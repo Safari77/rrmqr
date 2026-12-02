@@ -1,9 +1,11 @@
-use crate::DeQRError;
-use crate::DeQRResult;
-use crate::rmqr_decode::RMQR_MAX_PAYLOAD_SIZE;
-use crate::rmqr_decode::{RmqrCorrectedStream, RmqrMetaData, RmqrRawData};
-use g2p::{GaloisField, g2p};
 use std::collections::HashSet;
+
+use g2p::{GaloisField, g2p};
+
+use crate::{
+    DeQRError, DeQRResult,
+    rmqr_decode::{RMQR_MAX_PAYLOAD_SIZE, RmqrCorrectedStream, RmqrMetaData, RmqrRawData},
+};
 
 // Use same GF(2^8) as standard QR
 g2p!(GF256, 8, modulus: 0b1_0001_1101);

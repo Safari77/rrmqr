@@ -1,8 +1,10 @@
 //! rMQR (Rectangular Micro QR Code) finder pattern detection
-use crate::geometry::Perspective;
-use crate::identify::Point;
-use crate::prepare::{ImageBuffer, PreparedImage};
-use crate::rmqr_version_db::{RMQR_VERSION_DATA, correct_rmqr_format_pattern, extract_format_data};
+use crate::{
+    geometry::Perspective,
+    identify::Point,
+    prepare::{ImageBuffer, PreparedImage},
+    rmqr_version_db::{RMQR_VERSION_DATA, correct_rmqr_format_pattern, extract_format_data},
+};
 
 // ============================================================================
 // CONFIGURABLE PARAMETERS

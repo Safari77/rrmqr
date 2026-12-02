@@ -85,13 +85,17 @@ for grid in img.detect_rmqr_grids() {
 ```
 "##
 )]
-pub use self::decode::{MAX_PAYLOAD_SIZE, MetaData, RawData, Version};
-pub(crate) use self::detect::{CapStone, capstones_from_image};
-pub use self::identify::Point;
-pub(crate) use self::identify::SkewedGridLocation;
-pub use self::prepare::PreparedImage;
-use std::error::Error;
-use std::io::Write;
+use std::{error::Error, io::Write};
+
+pub use self::{
+    decode::{MAX_PAYLOAD_SIZE, MetaData, RawData, Version},
+    identify::Point,
+    prepare::PreparedImage,
+};
+pub(crate) use self::{
+    detect::{CapStone, capstones_from_image},
+    identify::SkewedGridLocation,
+};
 
 mod decode;
 mod detect;

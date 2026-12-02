@@ -7,12 +7,14 @@
 //! - Piecewise Affine: Wide symbols divided into bands, each with own affine transform
 //! - Grayscale Sampling: Binarize only after module sampling
 
-use crate::geometry::Perspective;
-use crate::identify::Point;
-use crate::prepare::{ImageBuffer, PreparedImage};
-use crate::rmqr_decode::RectBitGrid;
-use crate::rmqr_detect::RmqrRegion;
-use crate::rmqr_version_db::get_alignment_positions;
+use crate::{
+    geometry::Perspective,
+    identify::Point,
+    prepare::{ImageBuffer, PreparedImage},
+    rmqr_decode::RectBitGrid,
+    rmqr_detect::RmqrRegion,
+    rmqr_version_db::get_alignment_positions,
+};
 
 // ============================================================================
 // CONFIGURABLE PARAMETERS

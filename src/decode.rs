@@ -1,10 +1,11 @@
-use std::io::Write;
-use std::mem;
+use std::{io::Write, mem};
 
 use g2p::{GaloisField, g2p};
 
-use crate::version_db::{RSParameters, VERSION_DATA_BASE};
-use crate::{BitGrid, DeQRError, DeQRResult};
+use crate::{
+    BitGrid, DeQRError, DeQRResult,
+    version_db::{RSParameters, VERSION_DATA_BASE},
+};
 
 g2p!(GF16, 4, modulus: 0b1_0011);
 g2p!(GF256, 8, modulus: 0b1_0001_1101);

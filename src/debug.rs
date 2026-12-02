@@ -6,11 +6,13 @@
 
 use std::fmt::Write as FmtWrite;
 
-use crate::geometry::Perspective;
-use crate::identify::match_capstones::CapStoneGroup;
-use crate::prepare::{ImageBuffer, PreparedImage};
-use crate::version_db::VERSION_DATA_BASE;
-use crate::{BitGrid, CapStone, MetaData, Point};
+use crate::{
+    BitGrid, CapStone, MetaData, Point,
+    geometry::Perspective,
+    identify::match_capstones::CapStoneGroup,
+    prepare::{ImageBuffer, PreparedImage},
+    version_db::VERSION_DATA_BASE,
+};
 
 /// Debug configuration - set to true to enable various debug outputs
 pub struct DebugConfig {

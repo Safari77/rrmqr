@@ -1,8 +1,9 @@
-use crate::identify::Point;
-use crate::identify::match_capstones::CapStoneGroup;
+use std::{cmp, num::NonZeroUsize};
+
 use image::{GrayImage, Pixel, RgbImage};
 use lru::LruCache;
-use std::{cmp, num::NonZeroUsize};
+
+use crate::identify::{Point, match_capstones::CapStoneGroup};
 
 // ============================================================================
 // CONFIGURATION

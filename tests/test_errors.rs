@@ -1,18 +1,14 @@
 #![cfg(feature = "img")]
 
-use rrmqr::{DeQRError, PreparedImage};
-
 use std::io::{Error, ErrorKind, Write};
+
+use rrmqr::{DeQRError, PreparedImage};
 
 struct BrokenWriter {}
 
 impl Write for BrokenWriter {
     fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
-        println!(
-            "Writer got this data: {:?} (decoded: {:?})",
-            buf,
-            String::from_utf8_lossy(buf)
-        );
+        println!("Writer got this data: {:?} (decoded: {:?})", buf, String::from_utf8_lossy(buf));
         Err(Error::new(ErrorKind::PermissionDenied, "testing IoError"))
     }
     fn flush(&mut self) -> Result<(), Error> {
@@ -23,9 +19,7 @@ impl Write for BrokenWriter {
 
 #[test]
 fn test_io_error() {
-    let img = image::open("tests/data/errors/io_error.png")
-        .unwrap()
-        .to_luma8();
+    let img = image::open("tests/data/errors/io_error.png").unwrap().to_luma8();
 
     let mut search_img = PreparedImage::prepare(img);
     let grids = search_img.detect_grids();
@@ -42,9 +36,7 @@ fn test_io_error() {
 
 #[test]
 fn test_invalid_version() {
-    let img = image::open("tests/data/errors/invalid_version.gif")
-        .unwrap()
-        .to_luma8();
+    let img = image::open("tests/data/errors/invalid_version.gif").unwrap().to_luma8();
 
     let mut search_img = PreparedImage::prepare(img);
     let grids = search_img.detect_grids();
@@ -53,9 +45,7 @@ fn test_invalid_version() {
 
 #[test]
 fn test_format_ecc() {
-    let img = image::open("tests/data/errors/format_ecc.png")
-        .unwrap()
-        .to_luma8();
+    let img = image::open("tests/data/errors/format_ecc.png").unwrap().to_luma8();
 
     let mut search_img = PreparedImage::prepare(img);
     let grids = search_img.detect_grids();
@@ -71,9 +61,7 @@ fn test_format_ecc() {
 
 #[test]
 fn test_data_ecc() {
-    let img = image::open("tests/data/errors/data_ecc.png")
-        .unwrap()
-        .to_luma8();
+    let img = image::open("tests/data/errors/data_ecc.png").unwrap().to_luma8();
 
     let mut search_img = PreparedImage::prepare(img);
     let grids = search_img.detect_grids();
@@ -89,16 +77,12 @@ fn test_data_ecc() {
 
 #[test]
 fn test_should_not_panic() {
-    let img = image::open("tests/data/errors/should-not-panic-1.jpg")
-        .unwrap()
-        .to_luma8();
+    let img = image::open("tests/data/errors/should-not-panic-1.jpg").unwrap().to_luma8();
 
     let mut search_img = PreparedImage::prepare(img);
     let _ = search_img.detect_grids();
 
-    let img = image::open("tests/data/errors/should-not-panic-2.jpg")
-        .unwrap()
-        .to_luma8();
+    let img = image::open("tests/data/errors/should-not-panic-2.jpg").unwrap().to_luma8();
 
     let mut search_img = PreparedImage::prepare(img);
     let _ = search_img.detect_grids();

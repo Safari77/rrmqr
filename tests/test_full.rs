@@ -24,9 +24,7 @@ fn test_full_time() {
 
 #[test]
 fn test_full_large_version() {
-    let gif = image::open("tests/data/full/superlong.gif")
-        .unwrap()
-        .to_luma8();
+    let gif = image::open("tests/data/full/superlong.gif").unwrap().to_luma8();
 
     let mut search_img = rrmqr::PreparedImage::prepare(gif);
     let grids = search_img.detect_grids();
@@ -42,9 +40,7 @@ fn test_full_large_version() {
 
 #[test]
 fn test_full_multi() {
-    let png = image::open("tests/data/full/multiple.png")
-        .unwrap()
-        .to_luma8();
+    let png = image::open("tests/data/full/multiple.png").unwrap().to_luma8();
 
     let mut search_img = rrmqr::PreparedImage::prepare(png);
     let grids = search_img.detect_grids();
@@ -74,9 +70,7 @@ fn test_full_multi() {
 
 #[test]
 fn test_full_multi_rotated() {
-    let png = image::open("tests/data/full/multiple_rotated.png")
-        .unwrap()
-        .to_luma8();
+    let png = image::open("tests/data/full/multiple_rotated.png").unwrap().to_luma8();
 
     let mut search_img = rrmqr::PreparedImage::prepare(png);
     let grids = search_img.detect_grids();

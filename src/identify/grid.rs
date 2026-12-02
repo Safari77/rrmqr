@@ -3,8 +3,7 @@ use std::{cmp, mem};
 use crate::{
     BitGrid, CapStone, Point, geometry,
     identify::match_capstones::CapStoneGroup,
-    prepare::PreparedImage,
-    prepare::{AreaFiller, ColoredRegion, ImageBuffer, PixelColor, Row},
+    prepare::{AreaFiller, ColoredRegion, ImageBuffer, PixelColor, PreparedImage, Row},
     version_db::VERSION_DATA_BASE,
 };
 

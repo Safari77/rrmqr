@@ -1,13 +1,15 @@
 /* rmqr_decode.rs */
 //! rMQR (Rectangular Micro QR Code) decoding
 
-use crate::rmqr_ecc;
-use crate::rmqr_version_db::{
-    RMQR_VERSION_DATA, RmqrCharacterCountBits, RmqrVersionInfo, correct_rmqr_format_pattern,
-    extract_format_data, is_rmqr_reserved, rmqr_mask_bit, rmqr_version_from_dimensions,
-};
-use crate::{DeQRError, DeQRResult};
 use std::io::Write;
+
+use crate::{
+    DeQRError, DeQRResult, rmqr_ecc,
+    rmqr_version_db::{
+        RMQR_VERSION_DATA, RmqrCharacterCountBits, RmqrVersionInfo, correct_rmqr_format_pattern,
+        extract_format_data, is_rmqr_reserved, rmqr_mask_bit, rmqr_version_from_dimensions,
+    },
+};
 
 /// Maximum rMQR payload size in bytes
 pub const RMQR_MAX_PAYLOAD_SIZE: usize = 256;

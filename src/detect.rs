@@ -1,8 +1,7 @@
-use crate::prepare::{AreaFiller, ImageBuffer, PixelColor};
 use crate::{
     geometry::Perspective,
     identify::Point,
-    prepare::{ColoredRegion, PreparedImage, Row},
+    prepare::{AreaFiller, ColoredRegion, ImageBuffer, PixelColor, PreparedImage, Row},
 };
 
 /// A locator pattern of a QR grid
