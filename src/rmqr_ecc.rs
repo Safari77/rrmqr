@@ -24,7 +24,9 @@ pub fn rmqr_ecc_candidates(
     erasures: &[usize],
 ) -> Vec<(RmqrCorrectedStream, usize)> {
     let info = meta.version.info();
-    let ecc_params = &info.ecc[meta.ecc_level as usize];
+    let Some(ecc_params) = info.ecc.get(usize::from(meta.ecc_level)) else {
+        return Vec::new();
+    };
 
     let mut candidates = Vec::new();
     let mut tried_ns = HashSet::new();
@@ -142,17 +144,17 @@ fn decode_with_ns(
     let max_data_len = base_data_per_block + 1;
 
     for i in 0..max_data_len {
-        for b in 0..ns {
-            if i < blocks[b].0.len() {
+        for ((data, _), erasures) in blocks.iter_mut().zip(block_erasures.iter_mut()) {
+            if let Some(slot) = data.get_mut(i) {
                 if raw_ptr >= raw.len / 8 {
                     return Err(DeQRError::DataUnderflow);
                 }
 
-                blocks[b].0[i] = raw.data[raw_ptr];
+                *slot = *raw.data.get(raw_ptr).ok_or(DeQRError::DataUnderflow)?;
 
                 // If this raw byte was marked as erased, mark it in the block
                 if erasure_set.contains(&raw_ptr) {
-                    block_erasures[b].push(i); // 'i' is the index in the data part
+                    erasures.push(i); // 'i' is the index in the data part
                 }
 
                 raw_ptr += 1;
@@ -162,18 +164,19 @@ fn decode_with_ns(
 
     // --- 3. De-interleave ECC (and Map Erasures) ---
     for i in 0..ecc_per_block {
-        for b in 0..ns {
+        for ((data, ecc), erasures) in blocks.iter_mut().zip(block_erasures.iter_mut()) {
             if raw_ptr >= raw.len / 8 {
                 return Err(DeQRError::DataUnderflow);
             }
 
-            blocks[b].1[i] = raw.data[raw_ptr];
+            if let Some(slot) = ecc.get_mut(i) {
+                *slot = *raw.data.get(raw_ptr).ok_or(DeQRError::DataUnderflow)?;
+            }
 
             // If this raw byte was marked as erased, mark it in the block
             if erasure_set.contains(&raw_ptr) {
                 // Offset by data length since RS block is [Data... | ECC...]
-                let data_len = blocks[b].0.len();
-                block_erasures[b].push(data_len + i);
+                erasures.push(data.len() + i);
             }
 
             raw_ptr += 1;
@@ -214,8 +217,8 @@ fn decode_with_ns(
 
         total_errors += errors;
 
-        for i in 0..data.len() {
-            data[i] = full_block[i];
+        if let Some(corrected_data) = full_block.get(..data.len()) {
+            data.copy_from_slice(corrected_data);
         }
     }
 
@@ -223,14 +226,11 @@ fn decode_with_ns(
     let mut out =
         RmqrCorrectedStream { data: [0; RMQR_MAX_PAYLOAD_SIZE], ptr: 0, bit_len: total_data * 8 };
 
-    let mut out_ptr = 0;
     // Iterate over blocks to reconstruct stream (Consumes blocks)
+    let mut out_iter = out.data.iter_mut();
     for (data, _) in blocks {
-        for &byte in data.iter() {
-            if out_ptr < RMQR_MAX_PAYLOAD_SIZE {
-                out.data[out_ptr] = byte;
-                out_ptr += 1;
-            }
+        for (dst, &byte) in out_iter.by_ref().zip(data.iter()) {
+            *dst = byte;
         }
     }
 
@@ -248,13 +248,13 @@ pub fn correct_rmqr_block(
     let mut syndromes = [GF256::ZERO; MAX_POLY_LEN];
     let mut has_errors = false;
 
-    for i in 0..num_ecc {
+    for (i, slot) in syndromes.iter_mut().take(num_ecc).enumerate() {
         let mut s = GF256::ZERO;
         let alpha_i = GF256::GENERATOR.pow(i);
-        for byte in block.iter().take(n) {
-            s = s * alpha_i + GF256(*byte);
+        for &byte in block.iter() {
+            s = s * alpha_i + GF256(byte);
         }
-        syndromes[i] = s;
+        *slot = s;
         if s != GF256::ZERO {
             has_errors = true;
         }
@@ -271,29 +271,39 @@ pub fn correct_rmqr_block(
 
     for &pos in erasures {
         // Position is index from start, exponent is from end
-        let loc = GF256::GENERATOR.pow(n - 1 - pos);
+        let Some(exp) = n.checked_sub(1).and_then(|v| v.checked_sub(pos)) else {
+            return Err(DeQRError::DataEcc);
+        };
+        let loc = GF256::GENERATOR.pow(exp);
         for i in (1..=sigma_len).rev() {
             // sigma[i] = sigma[i] + sigma[i-1] * loc
-            sigma[i] += sigma[i - 1] * loc;
+            let Some(&prev) = sigma.get(i - 1) else {
+                continue;
+            };
+            if let Some(curr) = sigma.get_mut(i) {
+                *curr += prev * loc;
+            }
         }
         sigma_len += 1;
     }
 
     // 3. Berlekamp-Massey (Find remaining errors)
     // IMPORTANT: erasure_count is used to initialize the iteration depth
-    let (sigma, mut sigma_len) =
-        berlekamp_massey(&syndromes[0..num_ecc], sigma, sigma_len, erasures.len())?;
+    let syn_slice = syndromes.get(..num_ecc).ok_or(DeQRError::DataEcc)?;
+    let (sigma, mut sigma_len) = berlekamp_massey(syn_slice, sigma, sigma_len, erasures.len())?;
 
     // --- Normalize sigma degree ---
-    while sigma_len > 1 && sigma[sigma_len - 1] == GF256::ZERO {
+    while sigma_len > 1 && sigma.get(sigma_len - 1) == Some(&GF256::ZERO) {
         sigma_len -= 1;
     }
+
+    let sigma_slice = sigma.get(..sigma_len).ok_or(DeQRError::DataEcc)?;
 
     // 4. Chien Search
     let mut error_locs = Vec::with_capacity(num_ecc);
     for i in 0..n {
         let inv_loc = GF256::GENERATOR.pow(255 - i);
-        if eval_poly(&sigma[0..sigma_len], inv_loc) == GF256::ZERO {
+        if eval_poly(sigma_slice, inv_loc) == GF256::ZERO {
             // Root found at exponent i, which corresponds to position (n - 1 - i)
             error_locs.push(n - 1 - i);
         }
@@ -305,8 +315,8 @@ pub fn correct_rmqr_block(
     }
 
     // 5. Forney Algorithm
-    let omega = calc_omega(&syndromes[0..num_ecc], &sigma[0..sigma_len]);
-    let sigma_deriv = calc_derivative(&sigma[0..sigma_len]);
+    let omega = calc_omega(syn_slice, sigma_slice);
+    let sigma_deriv = calc_derivative(sigma_slice);
 
     for &loc_idx in &error_locs {
         let inv_x = GF256::GENERATOR.pow(255 - (n - 1 - loc_idx));
@@ -317,7 +327,9 @@ pub fn correct_rmqr_block(
         }
         // Standard magnitude calculation for b=0
         let mag = (num / den) * GF256::GENERATOR.pow(n - 1 - loc_idx);
-        block[loc_idx] = (GF256(block[loc_idx]) + mag).0;
+        if let Some(slot) = block.get_mut(loc_idx) {
+            *slot = (GF256(*slot) + mag).0;
+        }
     }
 
     Ok(error_locs.len())
@@ -338,11 +350,13 @@ fn berlekamp_massey(
     let mut m = 1;
 
     // Start iterations from the number of known erasures
-    for k in erasure_count..syndromes.len() {
-        let mut d = syndromes[k];
-        for i in 1..sigma_len {
-            if k >= i {
-                d += sigma[i] * syndromes[k - i];
+    for (k, &syn_k) in syndromes.iter().enumerate().skip(erasure_count) {
+        let mut d = syn_k;
+        if let Some(syn_prefix) = syndromes.get(..k) {
+            for (&sig_i, &syn_ki) in
+                sigma.iter().skip(1).take(sigma_len.saturating_sub(1)).zip(syn_prefix.iter().rev())
+            {
+                d += sig_i * syn_ki;
             }
         }
 
@@ -353,12 +367,12 @@ fn berlekamp_massey(
             let old_sigma = sigma;
             let old_sigma_len = sigma_len;
 
-            for i in 0..b_len {
-                let val = mult * b[i];
+            for (i, &bi) in b.iter().take(b_len).enumerate() {
+                let val = mult * bi;
                 if val != GF256::ZERO {
                     let target = i + m;
-                    if target < MAX_POLY_LEN {
-                        sigma[target] += val;
+                    if let Some(slot) = sigma.get_mut(target) {
+                        *slot += val;
                         if target >= sigma_len {
                             sigma_len = target + 1;
                         }
@@ -379,7 +393,7 @@ fn berlekamp_massey(
     }
 
     // Safety trim
-    while sigma_len > 1 && sigma[sigma_len - 1] == GF256::ZERO {
+    while sigma_len > 1 && sigma.get(sigma_len - 1) == Some(&GF256::ZERO) {
         sigma_len -= 1;
     }
 
@@ -388,18 +402,18 @@ fn berlekamp_massey(
 
 fn eval_poly(poly: &[GF256], x: GF256) -> GF256 {
     let mut res = GF256::ZERO;
-    for i in (0..poly.len()).rev() {
-        res = res * x + poly[i];
+    for &coeff in poly.iter().rev() {
+        res = res * x + coeff;
     }
     res
 }
 
 fn calc_omega(syndromes: &[GF256], sigma: &[GF256]) -> Vec<GF256> {
     let mut omega = vec![GF256::ZERO; syndromes.len()];
-    for i in 0..syndromes.len() {
-        for j in 0..sigma.len() {
-            if i >= j {
-                omega[i] += sigma[j] * syndromes[i - j];
+    for (i, slot) in omega.iter_mut().enumerate() {
+        if let Some(syn_prefix) = syndromes.get(..=i) {
+            for (&sig_j, &syn_ij) in sigma.iter().zip(syn_prefix.iter().rev()) {
+                *slot += sig_j * syn_ij;
             }
         }
     }
@@ -408,8 +422,8 @@ fn calc_omega(syndromes: &[GF256], sigma: &[GF256]) -> Vec<GF256> {
 
 fn calc_derivative(poly: &[GF256]) -> Vec<GF256> {
     let mut deriv = vec![GF256::ZERO; poly.len()];
-    for i in (1..poly.len()).step_by(2) {
-        deriv[i - 1] = poly[i];
+    for (dst, &src) in deriv.iter_mut().step_by(2).zip(poly.iter().skip(1).step_by(2)) {
+        *dst = src;
     }
     deriv
 }

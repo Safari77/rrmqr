@@ -1,9 +1,11 @@
 use std::{cmp, num::NonZeroUsize};
 
-use image::{GrayImage, Pixel, RgbImage};
+use image::{GrayImage, RgbImage};
 use lru::LruCache;
 
 use crate::identify::{Point, match_capstones::CapStoneGroup};
+
+const REGION_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(250);
 
 // ============================================================================
 // CONFIGURATION
@@ -67,15 +69,27 @@ impl<
     T: image::GenericImage<Pixel = image::Luma<u8>> + image::GenericImageView<Pixel = image::Luma<u8>>,
 > ImageBuffer for T
 {
+    #[inline]
     fn width(&self) -> usize {
         self.width() as usize
     }
+    #[inline]
     fn height(&self) -> usize {
         self.height() as usize
     }
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "image coordinates are bounded by u32 dimensions in GenericImageView"
+    )]
     fn get_pixel(&self, x: usize, y: usize) -> u8 {
         self.get_pixel(x as u32, y as u32).0[0]
     }
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "image coordinates are bounded by u32 dimensions in GenericImage"
+    )]
     fn set_pixel(&mut self, x: usize, y: usize, val: u8) {
         self.put_pixel(x as u32, y as u32, image::Luma::<u8>::from([val; 1]));
     }
@@ -100,10 +114,13 @@ impl ImageBuffer for BasicImageBuffer {
     }
     #[inline]
     fn get_pixel(&self, x: usize, y: usize) -> u8 {
-        self.pixels[(y * self.w) + x]
+        self.pixels.get((y * self.w) + x).copied().unwrap_or(0)
     }
+    #[inline]
     fn set_pixel(&mut self, x: usize, y: usize, val: u8) {
-        self.pixels[(y * self.w) + x] = val
+        if let Some(slot) = self.pixels.get_mut((y * self.w) + x) {
+            *slot = val;
+        }
     }
 }
 
@@ -205,7 +222,7 @@ where
                 buf,
                 w,
                 h,
-                config.adaptive_block_radius as usize,
+                config.adaptive_block_radius,
                 config.adaptive_threshold_delta,
             )
         } else {
@@ -220,7 +237,7 @@ where
                     buf.set_pixel(x, y, fill.into());
                 }
             }
-            PreparedImage { buffer: buf, cache: LruCache::new(NonZeroUsize::new(251).unwrap()) }
+            PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP) }
         };
 
         // Save debug bitmap (Fix: No try_into() needed)
@@ -231,14 +248,17 @@ where
 
     /// Helper to save the binary state to a file for debugging
     pub fn save_debug_bitmap(&self, path: &str) {
-        let mut img = image::GrayImage::new(self.width() as u32, self.height() as u32);
-        for y in 0..self.height() {
-            for x in 0..self.width() {
-                let val = match self.get_pixel_at(x, y) {
+        let (Ok(w), Ok(h)) = (u32::try_from(self.width()), u32::try_from(self.height())) else {
+            return;
+        };
+        let mut img = image::GrayImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let val = match self.get_pixel_at(x as usize, y as usize) {
                     PixelColor::Black => 0,
                     _ => 255,
                 };
-                img.put_pixel(x as u32, y as u32, image::Luma([val]));
+                img.put_pixel(x, y, image::Luma([val]));
             }
         }
         let _ = img.save(path);
@@ -255,8 +275,14 @@ where
         let b_w = config.rgb_bias[2];
 
         for (x, y, pixel) in img.enumerate_pixels() {
-            let p = pixel.channels();
-            let val = (p[0] as f32 * r_w + p[1] as f32 * g_w + p[2] as f32 * b_w) as u8;
+            let [r, g, b] = pixel.0;
+            let luma =
+                (f32::from(r) * r_w + f32::from(g) * g_w + f32::from(b) * b_w).clamp(0.0, 255.0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "luma is clamped to 0.0..=255.0 before converting to u8"
+            )]
+            let val = luma as u8;
             gray.put_pixel(x, y, image::Luma([val]));
         }
         gray
@@ -287,38 +313,42 @@ where
             for y in 0..h {
                 for x in 0..w {
                     let p = buf.get_pixel(x, y);
-                    let scaled = ((p as u32 - min as u32) * 255 / range as u32) as u8;
+                    let scaled = u8::try_from(u32::from(p - min) * 255 / u32::from(range))
+                        .unwrap_or(u8::MAX);
                     buf.set_pixel(x, y, scaled);
                 }
             }
         }
     }
 
-    fn prepare_adaptive_custom(mut buf: S, w: usize, h: usize, radius: usize, delta: i32) -> Self {
+    fn prepare_adaptive_custom(mut buf: S, w: usize, h: usize, radius: u32, delta: i32) -> Self {
+        let (Ok(w_u32), Ok(h_u32)) = (u32::try_from(w), u32::try_from(h)) else {
+            return PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP) };
+        };
         // 1. Convert S to GrayImage for imageproc
-        let mut gray_img = image::GrayImage::new(w as u32, h as u32);
-        for y in 0..h {
-            for x in 0..w {
+        let mut gray_img = image::GrayImage::new(w_u32, h_u32);
+        for (y_u32, y) in (0u32..).zip(0..h) {
+            for (x_u32, x) in (0u32..).zip(0..w) {
                 let p = buf.get_pixel(x, y);
-                gray_img.put_pixel(x as u32, y as u32, image::Luma([p]));
+                gray_img.put_pixel(x_u32, y_u32, image::Luma([p]));
             }
         }
 
         // 2. Run ImageProc Adaptive Threshold with configurable delta
-        let binary_img = imageproc::contrast::adaptive_threshold(&gray_img, radius as u32, delta);
+        let binary_img = imageproc::contrast::adaptive_threshold(&gray_img, radius, delta);
 
         // 3. Map back to PreparedImage buffer S
         // rqrr convention: 1 = Black, 0 = White
         // imageproc binary convention: 0 = Black, 255 = White
-        for y in 0..h {
-            for x in 0..w {
-                let pixel = binary_img.get_pixel(x as u32, y as u32)[0];
-                let val = if pixel == 0 { 1 } else { 0 };
+        for (y_u32, y) in (0u32..).zip(0..h) {
+            for (x_u32, x) in (0u32..).zip(0..w) {
+                let pixel = binary_img.get_pixel(x_u32, y_u32).0[0];
+                let val = u8::from(pixel == 0);
                 buf.set_pixel(x, y, val);
             }
         }
 
-        PreparedImage { buffer: buf, cache: LruCache::new(NonZeroUsize::new(251).unwrap()) }
+        PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP) }
     }
 
     /// Implementation of the Hybrid Binarizer from ZXing.
@@ -329,7 +359,7 @@ where
 
         // Window size in ZXing C++ is 40. The smoothing radius calculation there is
         // R = WINDOW_SIZE / BLOCK_SIZE / 2; -> 40 / 8 / 2 = 2.
-        const SMOOTHING_RADIUS: isize = 2;
+        const SMOOTHING_RADIUS: usize = 2;
 
         let w = buf.width();
         let h = buf.height();
@@ -365,10 +395,12 @@ where
                     }
                 }
 
-                if (max as u32).saturating_sub(min as u32) > MIN_DYNAMIC_RANGE {
-                    thresholds[y * sub_width + x] = ((max as u32 + min as u32) / 2) as i32;
-                } else {
-                    thresholds[y * sub_width + x] = 0;
+                if let Some(slot) = thresholds.get_mut(y * sub_width + x) {
+                    if u32::from(max).saturating_sub(u32::from(min)) > MIN_DYNAMIC_RANGE {
+                        *slot = (i32::from(max) + i32::from(min)) / 2;
+                    } else {
+                        *slot = 0;
+                    }
                 }
             }
         }
@@ -377,22 +409,25 @@ where
         // Apply gaussian-like smoothing filter over all non-zero thresholds and
         // fill any remaining gaps with nearest neighbor.
         let mut smoothed = vec![0i32; sub_width * sub_height];
+        let max_left = sub_width.saturating_sub(SMOOTHING_RADIUS + 1);
+        let max_top = sub_height.saturating_sub(SMOOTHING_RADIUS + 1);
 
         for y in 0..sub_height {
-            for x in 0..sub_width {
-                let left =
-                    (x as isize).clamp(SMOOTHING_RADIUS, sub_width as isize - SMOOTHING_RADIUS - 1);
-                let top = (y as isize)
-                    .clamp(SMOOTHING_RADIUS, sub_height as isize - SMOOTHING_RADIUS - 1);
+            let top = y.min(max_top).max(SMOOTHING_RADIUS.min(max_top));
+            let y_start = top.saturating_sub(SMOOTHING_RADIUS);
+            let y_end = cmp::min(top + SMOOTHING_RADIUS, sub_height.saturating_sub(1));
 
-                let mut sum = thresholds[y * sub_width + x] * 2;
+            for x in 0..sub_width {
+                let left = x.min(max_left).max(SMOOTHING_RADIUS.min(max_left));
+                let x_start = left.saturating_sub(SMOOTHING_RADIUS);
+                let x_end = cmp::min(left + SMOOTHING_RADIUS, sub_width.saturating_sub(1));
+
+                let mut sum = thresholds.get(y * sub_width + x).copied().unwrap_or(0) * 2;
                 let mut n = if sum > 0 { 2 } else { 0 };
 
-                for dy in -SMOOTHING_RADIUS..=SMOOTHING_RADIUS {
-                    for dx in -SMOOTHING_RADIUS..=SMOOTHING_RADIUS {
-                        let nx = left + dx;
-                        let ny = top + dy;
-                        let val = thresholds[(ny as usize) * sub_width + (nx as usize)];
+                for ny in y_start..=y_end {
+                    for nx in x_start..=x_end {
+                        let val = thresholds.get(ny * sub_width + nx).copied().unwrap_or(0);
                         sum += val;
                         if val > 0 {
                             n += 1;
@@ -400,7 +435,9 @@ where
                     }
                 }
 
-                smoothed[y * sub_width + x] = if n > 0 { sum / n } else { 0 };
+                if let Some(slot) = smoothed.get_mut(y * sub_width + x) {
+                    *slot = if n > 0 { sum / n } else { 0 };
+                }
             }
         }
 
@@ -409,26 +446,24 @@ where
         let mut last_valid_idx: Option<usize> = None;
 
         for i in 0..smoothed.len() {
-            if smoothed[i] > 0 {
+            let val = smoothed.get(i).copied().unwrap_or(0);
+            if val > 0 {
                 if let Some(last) = last_valid_idx
                     && last != i.saturating_sub(1)
+                    && let Some(gap) = smoothed.get_mut((last + 1)..i)
                 {
-                    // Fill gap
-                    let val = smoothed[i];
-                    for k in (last + 1)..i {
-                        smoothed[k] = val;
-                    }
+                    gap.fill(val);
                 }
                 last_valid_idx = Some(i);
             }
         }
 
         // Fill tail
-        if let Some(last) = last_valid_idx {
-            let fill_val = smoothed[last];
-            for k in (last + 1)..smoothed.len() {
-                smoothed[k] = fill_val;
-            }
+        if let Some(last) = last_valid_idx
+            && let Some(&fill_val) = smoothed.get(last)
+            && let Some(tail) = smoothed.get_mut((last + 1)..)
+        {
+            tail.fill(fill_val);
         }
 
         // 3. Apply Thresholds to create Binary Image
@@ -440,7 +475,10 @@ where
                 let x_offset = cmp::min(x * BLOCK_SIZE, w.saturating_sub(BLOCK_SIZE));
                 let x_limit = cmp::min(x_offset + BLOCK_SIZE, w);
 
-                let threshold = smoothed[y * sub_width + x] as u8;
+                let threshold = u8::try_from(
+                    smoothed.get(y * sub_width + x).copied().unwrap_or(0).clamp(0, 255),
+                )
+                .unwrap_or(0);
 
                 for yy in y_offset..y_limit {
                     for xx in x_offset..x_limit {
@@ -453,7 +491,7 @@ where
             }
         }
 
-        PreparedImage { buffer: buf, cache: LruCache::new(NonZeroUsize::new(251).unwrap()) }
+        PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP) }
     }
 }
 pub trait AreaFiller {
@@ -478,8 +516,10 @@ fn compute_otsu_threshold<S: ImageBuffer>(buf: &S) -> u8 {
     let mut histogram = [0u32; 256];
     for y in 0..h {
         for x in 0..w {
-            let pixel = buf.get_pixel(x, y) as usize;
-            histogram[pixel] += 1;
+            let pixel = usize::from(buf.get_pixel(x, y));
+            if let Some(bin) = histogram.get_mut(pixel) {
+                *bin += 1;
+            }
         }
     }
 
@@ -496,7 +536,7 @@ fn compute_otsu_threshold<S: ImageBuffer>(buf: &S) -> u8 {
 
     let total_pixels_f = total_pixels as f64;
 
-    for (threshold, &count) in histogram.iter().enumerate() {
+    for (threshold, &count) in (0u8..=255).zip(histogram.iter()) {
         weight_background += count as f64;
         if weight_background == 0.0 {
             continue;
@@ -507,7 +547,7 @@ fn compute_otsu_threshold<S: ImageBuffer>(buf: &S) -> u8 {
             break;
         }
 
-        sum_background += (threshold as f64) * (count as f64);
+        sum_background += f64::from(threshold) * f64::from(count);
 
         let mean_background = sum_background / weight_background;
         let mean_foreground = (sum_total - sum_background) / weight_foreground;
@@ -518,7 +558,7 @@ fn compute_otsu_threshold<S: ImageBuffer>(buf: &S) -> u8 {
 
         if variance > max_variance {
             max_variance = variance;
-            best_threshold = threshold as u8;
+            best_threshold = threshold;
         }
     }
 
@@ -716,11 +756,12 @@ where
                     continue;
                 }
 
-                let group_under_test = CapStoneGroup(
-                    capstones[pair.0].clone(),
-                    capstones[idx].clone(),
-                    capstones[pair.1].clone(),
-                );
+                let (Some(c0), Some(c1), Some(c2)) =
+                    (capstones.get(pair.0), capstones.get(idx), capstones.get(pair.1))
+                else {
+                    continue;
+                };
+                let group_under_test = CapStoneGroup(c0.clone(), c1.clone(), c2.clone());
 
                 crate::debug::log_capstone_group(&group_under_test, idx, pair);
 
@@ -759,7 +800,7 @@ where
             }
         }
 
-        PreparedImage { buffer: buf, cache: LruCache::new(NonZeroUsize::new(251).unwrap()) }
+        PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP) }
     }
 
     /// Return the width of the image
@@ -778,15 +819,16 @@ where
 
         // Fast path for most common cases
         match pixel {
-            0 => panic!("Tried to color white patch"),
+            0 => {
+                debug_assert!(false, "Tried to color white patch");
+                ColoredRegion::Tmp1
+            }
             1 => {
                 // Black pixel - need to flood fill and cache
                 let cache_fill = self.cache.len();
                 let reg_idx = if cache_fill == self.cache.cap().get() {
-                    let (c, reg) = self.cache.pop_lru().expect("fill is at capacity (251)");
-                    #[allow(clippy::single_match)]
-                    match reg {
-                        ColoredRegion::Unclaimed { src_x, src_y, color, .. } => {
+                    if let Some((c, reg)) = self.cache.pop_lru() {
+                        if let ColoredRegion::Unclaimed { src_x, src_y, color, .. } = reg {
                             let _ = self.flood_fill(
                                 src_x,
                                 src_y,
@@ -795,11 +837,12 @@ where
                                 |_| (),
                             );
                         }
-                        _ => (),
+                        c
+                    } else {
+                        0
                     }
-                    c
                 } else {
-                    cache_fill as u8
+                    u8::try_from(cache_fill).unwrap_or(0)
                 };
                 let next_reg_color = PixelColor::Discarded(reg_idx);
                 let counter = self.repaint_and_apply((x, y), next_reg_color, AreaCounter(0));
@@ -818,7 +861,7 @@ where
             r => {
                 // Discarded - lookup in cache
                 let reg_idx = r - 5;
-                *self.cache.get(&reg_idx).unwrap()
+                self.cache.get(&reg_idx).copied().unwrap_or(ColoredRegion::Tmp1)
             }
         }
     }
@@ -834,7 +877,8 @@ where
     {
         let src = self.buffer.get_pixel(x, y);
         if PixelColor::White == src || target_color == src {
-            panic!("Cannot repaint with white or same color");
+            debug_assert!(false, "Cannot repaint with white or same color");
+            return fill;
         }
 
         self.flood_fill(x, y, src, target_color.into(), fill)
@@ -842,9 +886,9 @@ where
 
     #[inline]
     pub fn get_pixel_at_point(&self, p: Point) -> PixelColor {
-        let x = cmp::max(0, cmp::min((self.width() - 1) as i32, p.x));
-        let y = cmp::max(0, cmp::min((self.height() - 1) as i32, p.y));
-        self.buffer.get_pixel(x as usize, y as usize).into()
+        let x = usize::try_from(p.x).unwrap_or(0).min(self.width().saturating_sub(1));
+        let y = usize::try_from(p.y).unwrap_or(0).min(self.height().saturating_sub(1));
+        self.buffer.get_pixel(x, y).into()
     }
 
     /// Returns the raw pixel byte (0=White, 1=Black, etc.)
@@ -861,7 +905,10 @@ where
 
     #[cfg(feature = "img")]
     pub fn write_state_to(&self, p: &str) {
-        let mut dyn_img = image::RgbImage::new(self.width() as u32, self.height() as u32);
+        let (Ok(w), Ok(h)) = (u32::try_from(self.width()), u32::try_from(self.height())) else {
+            return;
+        };
+        let mut dyn_img = image::RgbImage::new(w, h);
         const COLORS: [[u8; 3]; 8] = [
             [255, 0, 0],
             [0, 255, 0],
@@ -872,20 +919,20 @@ where
             [128, 128, 128],
             [128, 0, 128],
         ];
-        for y in 0..self.height() {
-            for x in 0..self.width() {
+        for (y_u32, y) in (0u32..).zip(0..self.height()) {
+            for (x_u32, x) in (0u32..).zip(0..self.width()) {
                 let px = self.buffer.get_pixel(x, y);
-                dyn_img.get_pixel_mut(x as u32, y as u32).0 = if px == 0 {
+                dyn_img.get_pixel_mut(x_u32, y_u32).0 = if px == 0 {
                     [255, 255, 255]
                 } else if px == 1 {
                     [0, 0, 0]
                 } else {
-                    let i = self.buffer.get_pixel(x, y) - 2;
-                    COLORS[(i % 8) as usize]
+                    let i = usize::from((px - 2) % 8);
+                    COLORS.get(i).copied().unwrap_or([0, 0, 0])
                 }
             }
         }
-        dyn_img.save(p).unwrap();
+        let _ = dyn_img.save(p);
     }
 
     fn flood_fill<F>(&mut self, x: usize, y: usize, from: u8, to: u8, mut fill: F) -> F
@@ -962,7 +1009,13 @@ impl PreparedImage<BasicImageBuffer> {
     where
         F: FnMut(usize, usize) -> bool,
     {
-        let capacity = w.checked_mul(h).expect("Image dimensions caused overflow");
+        let Some(capacity) = w.checked_mul(h) else {
+            return PreparedImage::without_preparation(BasicImageBuffer {
+                w: 0,
+                h: 0,
+                pixels: Box::new([]),
+            });
+        };
         let mut pixels = Vec::with_capacity(capacity);
 
         for y in 0..h {
@@ -984,7 +1037,13 @@ impl PreparedImage<BasicImageBuffer> {
     where
         F: FnMut(usize, usize) -> u8,
     {
-        let capacity = w.checked_mul(h).expect("Image dimensions caused overflow");
+        let Some(capacity) = w.checked_mul(h) else {
+            return PreparedImage::without_preparation(BasicImageBuffer {
+                w: 0,
+                h: 0,
+                pixels: Box::new([]),
+            });
+        };
         let mut data = Vec::with_capacity(capacity);
         for y in 0..h {
             for x in 0..w {
@@ -1010,7 +1069,7 @@ mod tests {
         }
         let buffer = BasicImageBuffer { w: 3, h: 3, pixels: pixels.into_boxed_slice() };
 
-        PreparedImage { buffer, cache: LruCache::new(NonZeroUsize::new(251).unwrap()) }
+        PreparedImage { buffer, cache: LruCache::new(REGION_CACHE_CAP) }
     }
 
     #[test]
@@ -1096,11 +1155,13 @@ mod tests {
         let mut test_u = img_from_array([[1, 0, 1], [1, 0, 1], [1, 1, 1]]);
 
         let reg = test_u.get_region((0, 0));
-        let (color, src_x, src_y, pixel_count) = match reg {
-            ColoredRegion::Unclaimed { color, src_x, src_y, pixel_count } => {
-                (color, src_x, src_y, pixel_count)
-            }
-            x => panic!("Expected Region::Unclaimed, got {:?}", x),
+        assert!(
+            matches!(reg, ColoredRegion::Unclaimed { .. }),
+            "Expected Region::Unclaimed, got {:?}",
+            reg
+        );
+        let ColoredRegion::Unclaimed { color, src_x, src_y, pixel_count } = reg else {
+            return;
         };
         assert_eq!(0, src_x);
         assert_eq!(0, src_y);
@@ -1121,11 +1182,11 @@ mod tests {
         let mut pixels = Vec::new();
 
         for v in [15u8, 18, 20, 22, 25] {
-            pixels.extend(std::iter::repeat(v).take(20));
+            pixels.extend(std::iter::repeat_n(v, 20));
         }
 
         for v in [180u8, 190, 200, 210, 220] {
-            pixels.extend(std::iter::repeat(v).take(20));
+            pixels.extend(std::iter::repeat_n(v, 20));
         }
 
         let buffer = BasicImageBuffer { w: pixels.len(), h: 1, pixels: pixels.into_boxed_slice() };

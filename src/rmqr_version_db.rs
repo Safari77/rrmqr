@@ -80,7 +80,11 @@ pub fn correct_rmqr_format_pattern(read_bits: u32, is_sub_finder: bool) -> Optio
 pub fn extract_format_data(corrected_pattern: u32, is_sub_finder: bool) -> u32 {
     let patterns =
         if is_sub_finder { &RMQR_FORMAT_PATTERNS_SUB } else { &RMQR_FORMAT_PATTERNS_MAIN };
-    patterns.iter().position(|&p| p == corrected_pattern).unwrap_or(0) as u32
+    patterns
+        .iter()
+        .position(|&p| p == corrected_pattern)
+        .and_then(|i| u32::try_from(i).ok())
+        .unwrap_or(0)
 }
 
 /// rMQR version from dimensions

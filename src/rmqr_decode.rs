@@ -37,16 +37,13 @@ pub struct RmqrVersion {
 impl RmqrVersion {
     pub fn from_dimensions(height: usize, width: usize) -> DeQRResult<Self> {
         rmqr_version_from_dimensions(height, width)
-            .map(|idx| RmqrVersion {
-                version_indicator: RMQR_VERSION_DATA[idx].version_indicator,
-                height,
-                width,
-            })
+            .and_then(|idx| RMQR_VERSION_DATA.get(idx))
+            .map(|info| RmqrVersion { version_indicator: info.version_indicator, height, width })
             .ok_or(DeQRError::InvalidVersion)
     }
 
     pub fn info(&self) -> &'static RmqrVersionInfo {
-        &RMQR_VERSION_DATA[self.version_indicator as usize]
+        RMQR_VERSION_DATA.get(usize::from(self.version_indicator)).unwrap_or(&RMQR_VERSION_DATA[0])
     }
 }
 
@@ -68,11 +65,11 @@ impl RmqrRawData {
     }
 
     pub fn push(&mut self, bit: bool) {
-        assert!(self.len / 8 < RMQR_MAX_PAYLOAD_SIZE);
-        let bitpos = (self.len & 7) as u8;
+        assert!((self.len >> 3) < RMQR_MAX_PAYLOAD_SIZE);
+        let bitpos = self.len & 7;
         let bytepos = self.len >> 3;
-        if bit {
-            self.data[bytepos] |= 0x80_u8 >> bitpos;
+        if bit && let Some(slot) = self.data.get_mut(bytepos) {
+            *slot |= 0x80_u8 >> bitpos;
         }
         self.len += 1;
     }
@@ -100,7 +97,9 @@ impl RmqrCorrectedStream {
         let mut ret = 0;
         let max_len = self.bits_remaining().min(nbits);
         for _ in 0..max_len {
-            let b = self.data[self.ptr >> 3];
+            let Some(&b) = self.data.get(self.ptr >> 3) else {
+                break;
+            };
             let bitpos = self.ptr & 7;
             ret <<= 1;
             if 0 != (b << bitpos) & 0x80 {
@@ -386,10 +385,7 @@ fn decode_format_bits(data_val: u32, width: usize, height: usize) -> DeQRResult<
     let version_indicator = (data_val & 0x1F) as u8;
 
     // Construct version from indicator (trusting bits)
-    if version_indicator as usize >= RMQR_VERSION_DATA.len() {
-        return Err(DeQRError::FormatEcc);
-    }
-    let info = &RMQR_VERSION_DATA[version_indicator as usize];
+    let info = RMQR_VERSION_DATA.get(usize::from(version_indicator)).ok_or(DeQRError::FormatEcc)?;
 
     let version = RmqrVersion { version_indicator, width: info.width, height: info.height };
 
@@ -425,34 +421,39 @@ where
     let width = grid.width();
     let height = grid.height();
     let info = meta.version.info();
-    let ecc_params = &info.ecc[meta.ecc_level as usize];
+    let Some(ecc_params) = info.ecc.get(usize::from(meta.ecc_level)) else {
+        return data;
+    };
     let total_codewords = ecc_params.bs;
     let capacity_bits = total_codewords * 8;
+    let debug_enabled = crate::debug::is_debug_enabled();
 
-    // Print the entire grid
-    crate::debug_log!("[rMQR] Grid #{} contents ({}x{}):", grid_index, width, height);
-    for row in 0..height {
-        let mut row_str = String::new();
-        for col in 0..width {
-            let bit = grid.bit(row, col);
-            let reserved = is_rmqr_reserved(height, width, row, col);
-            if reserved {
-                row_str.push(if bit { 'X' } else { '.' });
-            } else {
-                row_str.push(if bit { '1' } else { '0' });
+    if debug_enabled {
+        // Print the entire grid
+        crate::debug_log!("[rMQR] Grid #{} contents ({}x{}):", grid_index, width, height);
+        for row in 0..height {
+            let mut row_str = String::new();
+            for col in 0..width {
+                let bit = grid.bit(row, col);
+                let reserved = is_rmqr_reserved(height, width, row, col);
+                if reserved {
+                    row_str.push(if bit { 'X' } else { '.' });
+                } else {
+                    row_str.push(if bit { '1' } else { '0' });
+                }
             }
+            crate::debug_log!("[rMQR] Row {:2}: {}", row, row_str);
         }
-        crate::debug_log!("[rMQR] Row {:2}: {}", row, row_str);
-    }
 
-    // Print reserved area map
-    crate::debug_log!("[rMQR] Reserved area map:");
-    for row in 0..height {
-        let mut row_str = String::new();
-        for col in 0..width {
-            row_str.push(if is_rmqr_reserved(height, width, row, col) { 'R' } else { 'D' });
+        // Print reserved area map
+        crate::debug_log!("[rMQR] Reserved area map:");
+        for row in 0..height {
+            let mut row_str = String::new();
+            for col in 0..width {
+                row_str.push(if is_rmqr_reserved(height, width, row, col) { 'R' } else { 'D' });
+            }
+            crate::debug_log!("[rMQR] Row {:2}: {}", row, row_str);
         }
-        crate::debug_log!("[rMQR] Row {:2}: {}", row, row_str);
     }
 
     crate::debug_log!(
@@ -477,8 +478,11 @@ where
                     let raw_bit = grid.bit(row, col_right);
                     let mask_bit = rmqr_mask_bit(row, col_right);
                     let final_bit = raw_bit ^ mask_bit;
-                    let (px, py) = grid.get_pixel_coords(row, col_right).unwrap_or((-1.0, -1.0));
-                    bit_positions.push((data.len, row, col_right, px, py, raw_bit, final_bit));
+                    if debug_enabled {
+                        let (px, py) =
+                            grid.get_pixel_coords(row, col_right).unwrap_or((-1.0, -1.0));
+                        bit_positions.push((data.len, row, col_right, px, py, raw_bit, final_bit));
+                    }
                     data.push(final_bit);
                     if data.len >= capacity_bits {
                         break;
@@ -488,8 +492,10 @@ where
                     let raw_bit = grid.bit(row, col_left);
                     let mask_bit = rmqr_mask_bit(row, col_left);
                     let final_bit = raw_bit ^ mask_bit;
-                    let (px, py) = grid.get_pixel_coords(row, col_left).unwrap_or((-1.0, -1.0));
-                    bit_positions.push((data.len, row, col_left, px, py, raw_bit, final_bit));
+                    if debug_enabled {
+                        let (px, py) = grid.get_pixel_coords(row, col_left).unwrap_or((-1.0, -1.0));
+                        bit_positions.push((data.len, row, col_left, px, py, raw_bit, final_bit));
+                    }
                     data.push(final_bit);
                     if data.len >= capacity_bits {
                         break;
@@ -502,8 +508,11 @@ where
                     let raw_bit = grid.bit(row, col_right);
                     let mask_bit = rmqr_mask_bit(row, col_right);
                     let final_bit = raw_bit ^ mask_bit;
-                    let (px, py) = grid.get_pixel_coords(row, col_right).unwrap_or((-1.0, -1.0));
-                    bit_positions.push((data.len, row, col_right, px, py, raw_bit, final_bit));
+                    if debug_enabled {
+                        let (px, py) =
+                            grid.get_pixel_coords(row, col_right).unwrap_or((-1.0, -1.0));
+                        bit_positions.push((data.len, row, col_right, px, py, raw_bit, final_bit));
+                    }
                     data.push(final_bit);
                     if data.len >= capacity_bits {
                         break;
@@ -513,8 +522,10 @@ where
                     let raw_bit = grid.bit(row, col_left);
                     let mask_bit = rmqr_mask_bit(row, col_left);
                     let final_bit = raw_bit ^ mask_bit;
-                    let (px, py) = grid.get_pixel_coords(row, col_left).unwrap_or((-1.0, -1.0));
-                    bit_positions.push((data.len, row, col_left, px, py, raw_bit, final_bit));
+                    if debug_enabled {
+                        let (px, py) = grid.get_pixel_coords(row, col_left).unwrap_or((-1.0, -1.0));
+                        bit_positions.push((data.len, row, col_left, px, py, raw_bit, final_bit));
+                    }
                     data.push(final_bit);
                     if data.len >= capacity_bits {
                         break;
@@ -553,12 +564,14 @@ where
         }
     }
 
-    crate::debug_log!("[rMQR] Total bits read: {}", data.len);
-    let mut all_bytes = String::new();
-    for i in 0..(data.len / 8) {
-        all_bytes.push_str(&format!("{:02X} ", data.data[i]));
+    if debug_enabled {
+        crate::debug_log!("[rMQR] Total bits read: {}", data.len);
+        let mut all_bytes = String::new();
+        for &byte in data.data.iter().take(data.len / 8) {
+            all_bytes.push_str(&format!("{:02X} ", byte));
+        }
+        crate::debug_log!("[rMQR] All bytes: {}", all_bytes);
     }
-    crate::debug_log!("[rMQR] All bytes: {}", all_bytes);
 
     data
 }
@@ -671,7 +684,10 @@ where
             return Err(DeQRError::UnknownDataType);
         }
 
-        w.write_all(&[ALPHA_MAP[val / 45], ALPHA_MAP[val % 45]]).map_err(|_| DeQRError::IoError)?;
+        let (Some(&c1), Some(&c2)) = (ALPHA_MAP.get(val / 45), ALPHA_MAP.get(val % 45)) else {
+            return Err(DeQRError::UnknownDataType);
+        };
+        w.write_all(&[c1, c2]).map_err(|_| DeQRError::IoError)?;
         remaining -= 2;
     }
 
@@ -681,11 +697,11 @@ where
         }
         let val = s.take_bits(6);
 
-        if val >= 45 {
+        let Some(&ch) = ALPHA_MAP.get(val) else {
             return Err(DeQRError::UnknownDataType);
-        }
+        };
 
-        w.write_all(&[ALPHA_MAP[val]]).map_err(|_| DeQRError::IoError)?;
+        w.write_all(&[ch]).map_err(|_| DeQRError::IoError)?;
     }
     Ok(())
 }
@@ -703,7 +719,8 @@ where
         if s.bits_remaining() < 8 {
             return Err(DeQRError::DataUnderflow);
         }
-        w.write_all(&[s.take_bits(8) as u8]).map_err(|_| DeQRError::IoError)?;
+        let byte = u8::try_from(s.take_bits(8)).map_err(|_| DeQRError::DataOverflow)?;
+        w.write_all(&[byte]).map_err(|_| DeQRError::IoError)?;
     }
     Ok(())
 }
@@ -725,12 +742,13 @@ where
         let ms_b = d / 0xc0;
         let ls_b = d % 0xc0;
         let intermediate = (ms_b << 8) | ls_b;
-        let sjw = if intermediate + 0x8140 <= 0x9ffc {
-            (intermediate + 0x8140) as u16
+        let sjw_val = if intermediate + 0x8140 <= 0x9ffc {
+            intermediate + 0x8140
         } else {
-            (intermediate + 0xc140) as u16
+            intermediate + 0xc140
         };
-        w.write_all(&[(sjw >> 8) as u8, (sjw & 0xff) as u8]).map_err(|_| DeQRError::IoError)?;
+        let sjw = u16::try_from(sjw_val).map_err(|_| DeQRError::DataOverflow)?;
+        w.write_all(&sjw.to_be_bytes()).map_err(|_| DeQRError::IoError)?;
     }
     Ok(())
 }

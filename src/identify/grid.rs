@@ -64,9 +64,9 @@ impl SkewedGridLocation {
          * to the grid.
          */
         crate::debug_log!("Rotating capstones to align corners...");
-        rotate_capstone(&mut group.0, &h0, &hd, "A");
-        rotate_capstone(&mut group.1, &h0, &hd, "B");
-        rotate_capstone(&mut group.2, &h0, &hd, "C");
+        rotate_capstone(&mut group.0, &h0, &hd, "A")?;
+        rotate_capstone(&mut group.1, &h0, &hd, "B")?;
+        rotate_capstone(&mut group.2, &h0, &hd, "C")?;
         /* Check the timing pattern. This doesn't require a perspective
          * transform.
          */
@@ -104,15 +104,17 @@ impl SkewedGridLocation {
                 // 2. Must be within reasonable bounds of the image
                 // 3. Must be reasonably close to geometric estimate (for axis-aligned QR codes,
                 //    line_intersect can produce garbage because lines are parallel)
-                let margin = img.width() as i32 / 4;
+                let img_w = i32::try_from(img.width()).unwrap_or(i32::MAX);
+                let img_h = i32::try_from(img.height()).unwrap_or(i32::MAX);
+                let margin = img_w / 4;
                 let in_bounds = intersection.x >= 0
                     && intersection.y >= 0
-                    && intersection.x <= img.width() as i32 + margin
-                    && intersection.y <= img.height() as i32 + margin;
+                    && intersection.x <= img_w.saturating_add(margin)
+                    && intersection.y <= img_h.saturating_add(margin);
 
                 // Check if reasonably close to geometric estimate
                 // Use 30% of image dimension as threshold
-                let max_diff = img.width() as i32 * 3 / 10;
+                let max_diff = img_w.saturating_mul(3) / 10;
                 let close_to_estimate = (intersection.x - expected_x).abs() < max_diff
                     && (intersection.y - expected_y).abs() < max_diff;
 
@@ -267,24 +269,23 @@ where
     Some(jiggle_perspective(img, initial, grid_size))
 }
 
-fn rotate_capstone(cap: &mut CapStone, h0: &Point, hd: &Point, name: &str) {
+fn rotate_capstone(cap: &mut CapStone, h0: &Point, hd: &Point, name: &str) -> Option<()> {
     let (best_idx, _) = cap
         .corners
         .iter()
         .enumerate()
-        .min_by_key(|(_, a)| (a.x - h0.x) * (-hd.y) + (a.y - h0.y) * hd.x)
-        .expect("corners cannot be empty");
+        .min_by_key(|(_, a)| (a.x - h0.x) * (-hd.y) + (a.y - h0.y) * hd.x)?;
 
     crate::debug_log!("Capstone {}: rotating by {} positions", name, best_idx);
     crate::debug_log!("  Before rotation: corners[0]=({}, {})", cap.corners[0].x, cap.corners[0].y);
 
     /* Rotate the capstone */
     cap.corners.rotate_left(best_idx);
-    cap.c = geometry::Perspective::create(&cap.corners, 7.0, 7.0)
-        .expect("rotated perspective can't fail");
+    cap.c = geometry::Perspective::create(&cap.corners, 7.0, 7.0)?;
 
     crate::debug_log!("  After rotation:  corners[0]=({}, {})", cap.corners[0].x, cap.corners[0].y);
     crate::debug::log_capstone_rotation(name, best_idx, &cap.corners);
+    Some(())
 }
 
 //* Try the measure the timing pattern for a given QR code. This does
@@ -319,7 +320,7 @@ where
     /* Choose the nearest allowable grid size */
     assert!(scan >= 1);
     let size = scan + 13;
-    let ver = (size as f64 - 15.0).floor() as usize / 4;
+    let ver = size.saturating_sub(15) / 4;
     let grid_size = ver * 4 + 17;
 
     crate::debug::log_timing_pattern(hscan, vscan, grid_size);
@@ -341,7 +342,9 @@ where
             && prev != pixel
         {
             count += 1;
-            transitions.push((i, p.x, p.y, format!("{:?}", pixel)));
+            if crate::debug::is_debug_enabled() {
+                transitions.push((i, p.x, p.y, format!("{:?}", pixel)));
+            }
         }
         previous = Some(pixel);
     }
@@ -400,8 +403,12 @@ where
     let mut search_steps = 0;
 
     while step_size * step_size < size_estimate * 100 {
-        const DX_MAP: [i32; 4] = [1, 0, -1, 0];
-        const DY_MAP: [i32; 4] = [0, -1, 0, 1];
+        let (dx, dy) = match dir {
+            0 => (1, 0),
+            1 => (0, -1),
+            2 => (-1, 0),
+            _ => (0, 1),
+        };
         for _pass in 0..step_size {
             search_steps += 1;
             let x = align_seed.x as usize;
@@ -437,8 +444,8 @@ where
                 }
             }
 
-            align_seed.x += DX_MAP[dir];
-            align_seed.y += DY_MAP[dir];
+            align_seed.x += dx;
+            align_seed.y += dy;
         }
 
         // Cycle directions
@@ -460,19 +467,25 @@ struct LeftMostFinder {
 
 impl AreaFiller for LeftMostFinder {
     fn update(&mut self, row: Row) {
-        let left_d = -self.line_p.y * (row.left as i32) + self.line_p.x * row.y as i32;
-        let right_d = -self.line_p.y * (row.right as i32) + self.line_p.x * row.y as i32;
+        let (Ok(ry), Ok(rl), Ok(rr)) =
+            (i32::try_from(row.y), i32::try_from(row.left), i32::try_from(row.right))
+        else {
+            return;
+        };
+
+        let left_d = -self.line_p.y * rl + self.line_p.x * ry;
+        let right_d = -self.line_p.y * rr + self.line_p.x * ry;
 
         if left_d < self.score {
             self.score = left_d;
-            self.best.x = row.left as i32;
-            self.best.y = row.y as i32;
+            self.best.x = rl;
+            self.best.y = ry;
         }
 
         if right_d < self.score {
             self.score = right_d;
-            self.best.x = row.right as i32;
-            self.best.y = row.y as i32;
+            self.best.x = rr;
+            self.best.y = ry;
         }
     }
 }
@@ -501,21 +514,26 @@ where
 
     for pass in 0..5 {
         let pass_start_fitness = best;
-        for i in 0..16 {
-            let j = i >> 1;
-            let old = perspective.0[j];
-            let step = adjustments[j];
-
-            let new = if i & 1 != 0 { old + step } else { old - step };
-
-            perspective.0[j] = new;
-            let test = fitness_all(img, &perspective, grid_size);
-            if test > best { best = test } else { perspective.0[j] = old }
+        for (j, &step) in adjustments.iter().enumerate() {
+            for sign in [-1.0f64, 1.0f64] {
+                let Some(&old) = perspective.0.get(j) else {
+                    continue;
+                };
+                let new = old + sign * step;
+                if let Some(slot) = perspective.0.get_mut(j) {
+                    *slot = new;
+                }
+                let test = fitness_all(img, &perspective, grid_size);
+                if test > best {
+                    best = test;
+                } else if let Some(slot) = perspective.0.get_mut(j) {
+                    *slot = old;
+                }
+            }
         }
 
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..8 {
-            adjustments[i] *= 0.5f64;
+        for adj in &mut adjustments {
+            *adj *= 0.5f64;
         }
 
         crate::debug::log_jiggle_perspective(pass_start_fitness, best, pass);
@@ -537,11 +555,16 @@ where
     S: ImageBuffer,
 {
     let version = version_from_grid_size(grid_size);
-    let info = &VERSION_DATA_BASE[version];
+    let Some(info) = VERSION_DATA_BASE.get(version) else {
+        return 0;
+    };
+    let Ok(grid_size_i32) = i32::try_from(grid_size) else {
+        return 0;
+    };
     let mut score = 0;
 
     /* Check the timing pattern */
-    for i in 0..(grid_size as i32 - 14) {
+    for i in 0..(grid_size_i32 - 14) {
         let expect = if 0 != i & 1 { 1 } else { -1 };
         score += fitness_cell(img, perspective, i + 7, 6) * expect;
         score += fitness_cell(img, perspective, 6, i + 7) * expect;
@@ -549,21 +572,25 @@ where
 
     /* Check capstones */
     score += fitness_capstone(img, perspective, 0, 0);
-    score += fitness_capstone(img, perspective, grid_size as i32 - 7, 0);
-    score += fitness_capstone(img, perspective, 0, grid_size as i32 - 7);
+    score += fitness_capstone(img, perspective, grid_size_i32 - 7, 0);
+    score += fitness_capstone(img, perspective, 0, grid_size_i32 - 7);
 
     /* Check alignment patterns */
-    let mut ap_count = 0;
-    while ap_count < 7 && info.apat[ap_count] != 0 {
-        ap_count += 1
+    let ap_count = info.apat.iter().take_while(|&&v| v != 0).count();
+    let apats = info.apat.get(..ap_count).unwrap_or(&[]);
+    for &ap in apats.iter().skip(1).take(ap_count.saturating_sub(2)) {
+        if let Ok(ap_i32) = i32::try_from(ap) {
+            score += fitness_apat(img, perspective, 6, ap_i32);
+            score += fitness_apat(img, perspective, ap_i32, 6);
+        }
     }
-    for i in 1..(ap_count.saturating_sub(1)) {
-        score += fitness_apat(img, perspective, 6, info.apat[i] as i32);
-        score += fitness_apat(img, perspective, info.apat[i] as i32, 6);
-    }
-    for i in 1..ap_count {
-        for j in 1..ap_count {
-            score += fitness_apat(img, perspective, info.apat[i] as i32, info.apat[j] as i32);
+    for &ap_i in apats.iter().skip(1) {
+        if let Ok(ap_i32) = i32::try_from(ap_i) {
+            for &ap_j in apats.iter().skip(1) {
+                if let Ok(ap_j32) = i32::try_from(ap_j) {
+                    score += fitness_apat(img, perspective, ap_i32, ap_j32);
+                }
+            }
         }
     }
     score
@@ -618,10 +645,9 @@ where
     let x_f = x as f64;
     let y_f = y as f64;
 
-    #[allow(clippy::needless_range_loop)]
-    for v in 0..3 {
-        for u in 0..3 {
-            let p = perspective.map(x_f + OFFSETS[u], y_f + OFFSETS[v]);
+    for &v_off in &OFFSETS {
+        for &u_off in &OFFSETS {
+            let p = perspective.map(x_f + u_off, y_f + v_off);
 
             // OPTIMIZATION: Single-branch bounds check.
             // Casting a negative i32 to usize results in a huge number (wrapping),

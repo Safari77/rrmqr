@@ -212,17 +212,11 @@ impl LineScanner {
         // changes and only if the newly observed color is white (0)
         if self.last_color == 0 && self.color_changes >= 5 {
             const CHECK: [usize; 5] = [1, 1, 3, 1, 1];
-            let avg = (self.lookbehind_buf[0]
-                + self.lookbehind_buf[1]
-                + self.lookbehind_buf[3]
-                + self.lookbehind_buf[4])
-                / 4;
+            let [b0, b1, _, b3, b4] = self.lookbehind_buf;
+            let avg = (b0 + b1 + b3 + b4) / 4;
             let err = avg * 3 / 4;
-            #[allow(clippy::needless_range_loop)]
-            for i in 0..5 {
-                if self.lookbehind_buf[i] < CHECK[i] * avg - err
-                    || self.lookbehind_buf[i] > CHECK[i] * avg + err
-                {
+            for (&run, &weight) in self.lookbehind_buf.iter().zip(CHECK.iter()) {
+                if run < weight * avg - err || run > weight * avg + err {
                     return false;
                 }
             }
@@ -310,7 +304,7 @@ where
     S: ImageBuffer,
 {
     /* Find the corners of the ring */
-    let start_point = Point { x: linepos.right as i32, y: y as i32 };
+    let start_point = Point { x: i32::try_from(linepos.right).ok()?, y: i32::try_from(y).ok()? };
     let first_corner_finder = FirstCornerFinder::new(start_point);
     let first_corner_finder =
         img.repaint_and_apply((linepos.right, y), PixelColor::Tmp1, first_corner_finder);
@@ -336,7 +330,7 @@ where
     S: ImageBuffer,
 {
     // For vertical scan, linepos positions are y-coordinates
-    let start_point = Point { x: x as i32, y: linepos.right as i32 };
+    let start_point = Point { x: i32::try_from(x).ok()?, y: i32::try_from(linepos.right).ok()? };
     let first_corner_finder = FirstCornerFinder::new(start_point);
     let first_corner_finder =
         img.repaint_and_apply((x, linepos.right), PixelColor::Tmp1, first_corner_finder);
@@ -375,21 +369,27 @@ impl FirstCornerFinder {
 
 impl AreaFiller for FirstCornerFinder {
     fn update(&mut self, row: Row) {
-        let dy = (row.y as i32) - self.initial.y;
-        let l_dx = (row.left as i32) - self.initial.x;
-        let r_dx = (row.right as i32) - self.initial.x;
+        let (Ok(ry), Ok(rl), Ok(rr)) =
+            (i32::try_from(row.y), i32::try_from(row.left), i32::try_from(row.right))
+        else {
+            return;
+        };
+
+        let dy = ry - self.initial.y;
+        let l_dx = rl - self.initial.x;
+        let r_dx = rr - self.initial.x;
 
         let l_dist = l_dx * l_dx + dy * dy;
         let r_dist = r_dx * r_dx + dy * dy;
 
         if l_dist > self.score {
             self.score = l_dist;
-            self.best = Point { x: row.left as i32, y: row.y as i32 }
+            self.best = Point { x: rl, y: ry }
         }
 
         if r_dist > self.score {
             self.score = r_dist;
-            self.best = Point { x: row.right as i32, y: row.y as i32 }
+            self.best = Point { x: rr, y: ry }
         }
     }
 }
@@ -430,23 +430,34 @@ impl AllCornerFinder {
 
 impl AreaFiller for AllCornerFinder {
     fn update(&mut self, row: Row) {
-        let l_par_score = (row.left as i32) * self.baseline.x + (row.y as i32) * self.baseline.y;
-        let l_ort_score = -(row.left as i32) * self.baseline.y + (row.y as i32) * self.baseline.x;
+        let (Ok(ry), Ok(rl), Ok(rr)) =
+            (i32::try_from(row.y), i32::try_from(row.left), i32::try_from(row.right))
+        else {
+            return;
+        };
+
+        let l_par_score = rl * self.baseline.x + ry * self.baseline.y;
+        let l_ort_score = -rl * self.baseline.y + ry * self.baseline.x;
         let l_scores = [l_par_score, l_ort_score, -l_par_score, -l_ort_score];
 
-        let r_par_score = (row.right as i32) * self.baseline.x + (row.y as i32) * self.baseline.y;
-        let r_ort_score = -(row.right as i32) * self.baseline.y + (row.y as i32) * self.baseline.x;
+        let r_par_score = rr * self.baseline.x + ry * self.baseline.y;
+        let r_ort_score = -rr * self.baseline.y + ry * self.baseline.x;
         let r_scores = [r_par_score, r_ort_score, -r_par_score, -r_ort_score];
 
-        for j in 0..4 {
-            if l_scores[j] > self.scores[j] {
-                self.scores[j] = l_scores[j];
-                self.best[j] = Point { x: row.left as i32, y: row.y as i32 }
+        for (((&l_score, &r_score), score), best) in l_scores
+            .iter()
+            .zip(r_scores.iter())
+            .zip(self.scores.iter_mut())
+            .zip(self.best.iter_mut())
+        {
+            if l_score > *score {
+                *score = l_score;
+                *best = Point { x: rl, y: ry };
             }
 
-            if r_scores[j] > self.scores[j] {
-                self.scores[j] = r_scores[j];
-                self.best[j] = Point { x: row.right as i32, y: row.y as i32 }
+            if r_score > *score {
+                *score = r_score;
+                *best = Point { x: rr, y: ry };
             }
         }
     }
@@ -460,88 +471,99 @@ mod tests {
     #[test]
     fn test_capstone_finder_small() {
         // 0 = White, 1 = Black
-        let mut line = [1u8, 0, 1, 1, 1, 0, 1, 0].iter();
+        let line = [1u8, 0, 1, 1, 1, 0, 1, 0];
         let mut finder = LineScanner::new(0); // Start with White
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
+        let results: Vec<_> = line.into_iter().map(|px| finder.advance(px)).collect();
         assert_eq!(
-            Some(LinePosition { left: 1, stone: 3, right: 7 }),
-            finder.advance(*line.next().unwrap())
+            results,
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(LinePosition { left: 1, stone: 3, right: 7 }),
+            ]
         );
     }
 
     #[test]
     fn test_capstone_finder_start() {
-        let mut line = [0u8, 1, 1, 1, 0, 1, 0].iter();
+        let line = [0u8, 1, 1, 1, 0, 1, 0];
         let mut finder = LineScanner::new(1); // Start with Black
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
+        let results: Vec<_> = line.into_iter().map(|px| finder.advance(px)).collect();
         assert_eq!(
-            Some(LinePosition { left: 0, stone: 2, right: 6 }),
-            finder.advance(*line.next().unwrap())
+            results,
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(LinePosition { left: 0, stone: 2, right: 6 })
+            ]
         );
     }
 
     #[test]
     fn test_capstone_finder_multiple() {
-        let mut line = [0u8, 1, 1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0].iter();
+        let line = [0u8, 1, 1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0];
         let mut finder = LineScanner::new(1); // Start with Black
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
+        let results: Vec<_> = line.into_iter().map(|px| finder.advance(px)).collect();
         assert_eq!(
-            Some(LinePosition { left: 0, stone: 2, right: 6 }),
-            finder.advance(*line.next().unwrap())
-        );
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(
-            Some(LinePosition { left: 6, stone: 8, right: 12 }),
-            finder.advance(*line.next().unwrap())
+            results,
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(LinePosition { left: 0, stone: 2, right: 6 }),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(LinePosition { left: 6, stone: 8, right: 12 }),
+            ]
         );
     }
 
     #[test]
     fn test_capstone_finder_variance() {
-        let mut line = [1u8, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0].iter();
+        let line = [1u8, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0];
         let mut finder = LineScanner::new(0); // Start with White
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
-        assert_eq!(None, finder.advance(*line.next().unwrap()));
+        let results: Vec<_> = line.into_iter().map(|px| finder.advance(px)).collect();
         assert_eq!(
-            Some(LinePosition { left: 1, stone: 6, right: 13 }),
-            finder.advance(*line.next().unwrap())
+            results,
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(LinePosition { left: 1, stone: 6, right: 13 }),
+            ]
         );
     }
 
     fn img_from_array(array: [[u8; 3]; 3]) -> PreparedImage<BasicImageBuffer> {
-        crate::PreparedImage::prepare_from_bitmap(3, 3, |x, y| array[y][x] == 1)
+        crate::PreparedImage::prepare_from_bitmap(3, 3, |x, y| {
+            array.get(y).and_then(|row| row.get(x)).copied() == Some(1)
+        })
     }
 
     #[test]
@@ -577,44 +599,50 @@ mod tests {
             [1, 0, 0, 0, 0, 0, 1],
             [1, 1, 1, 1, 1, 1, 1],
         ];
-        let mut prep_image =
-            crate::PreparedImage::prepare_from_bitmap(7, 7, |x, y| array[y][x] == 1);
+        let mut prep_image = crate::PreparedImage::prepare_from_bitmap(7, 7, |x, y| {
+            array.get(y).and_then(|row| row.get(x)).copied() == Some(1)
+        });
         let caps = crate::capstones_from_image(&mut prep_image);
         assert_eq!(1, caps.len());
-        assert_eq!(Point { x: 3, y: 3 }, caps[0].center)
+        assert_eq!(Some(Point { x: 3, y: 3 }), caps.first().map(|c| c.center))
     }
 
-    fn load_and_find(img: &[u8]) -> Vec<CapStone> {
-        let img = image::load_from_memory(img).unwrap().to_luma8();
+    fn load_and_find(img: &[u8]) -> Result<Vec<CapStone>, Box<dyn std::error::Error>> {
+        let img = image::load_from_memory(img)?.to_luma8();
         let w = img.width() as usize;
         let h = img.height() as usize;
+        let raw = img.as_raw();
         let mut img = crate::PreparedImage::prepare_from_greyscale(w, h, |x, y| {
-            img.get_pixel(x as u32, y as u32).0[0]
+            raw.get(y * w + x).copied().unwrap_or(0)
         });
-        crate::capstones_from_image(&mut img)
+        Ok(crate::capstones_from_image(&mut img))
     }
 
     #[test]
-    fn test_cap() {
-        let caps = load_and_find(include_bytes!("test_data/cap.png"));
+    fn test_cap() -> Result<(), Box<dyn std::error::Error>> {
+        let caps = load_and_find(include_bytes!("test_data/cap.png"))?;
         assert_eq!(1, caps.len());
+        Ok(())
     }
 
     #[test]
-    fn test_cap_connected() {
-        let caps = load_and_find(include_bytes!("test_data/cap_connect.png"));
+    fn test_cap_connected() -> Result<(), Box<dyn std::error::Error>> {
+        let caps = load_and_find(include_bytes!("test_data/cap_connect.png"))?;
         assert_eq!(0, caps.len());
+        Ok(())
     }
 
     #[test]
-    fn test_cap_disconnected() {
-        let caps = load_and_find(include_bytes!("test_data/cap_disconnect.png"));
+    fn test_cap_disconnected() -> Result<(), Box<dyn std::error::Error>> {
+        let _caps = load_and_find(include_bytes!("test_data/cap_disconnect.png"))?;
         // TODO assert_eq!(0, caps.len());
+        Ok(())
     }
 
     #[test]
-    fn test_cap_size() {
-        let caps = load_and_find(include_bytes!("test_data/cap_size.png"));
+    fn test_cap_size() -> Result<(), Box<dyn std::error::Error>> {
+        let caps = load_and_find(include_bytes!("test_data/cap_size.png"))?;
         assert_eq!(0, caps.len());
+        Ok(())
     }
 }

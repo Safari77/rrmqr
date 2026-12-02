@@ -60,12 +60,12 @@ pub struct RawData {
 impl RawData {
     /// Push a new bit into the bit stream
     pub fn push(&mut self, bit: bool) {
-        assert!((self.len / 8) < MAX_PAYLOAD_SIZE);
-        let bitpos = (self.len & 7) as u8;
+        assert!((self.len >> 3) < MAX_PAYLOAD_SIZE);
+        let bitpos = self.len & 7;
         let bytepos = self.len >> 3;
 
-        if bit {
-            self.data[bytepos] |= 0x80_u8 >> bitpos;
+        if bit && let Some(slot) = self.data.get_mut(bytepos) {
+            *slot |= 0x80_u8 >> bitpos;
         }
         self.len += 1;
     }
@@ -89,7 +89,9 @@ impl CorrectedDataStream {
         let max_len = ::std::cmp::min(self.bits_remaining(), nbits);
         assert!(max_len <= mem::size_of::<usize>() * 8);
         for _ in 0..max_len {
-            let b = self.data[self.ptr >> 3];
+            let Some(&b) = self.data.get(self.ptr >> 3) else {
+                break;
+            };
             let bitpos = self.ptr & 7;
             ret <<= 1;
             if 0 != (b << bitpos) & 0x80 {
@@ -221,18 +223,18 @@ where
         Err(DeQRError::DataUnderflow)?
     }
 
-    let mut _eci = ds.take_bits(8) as u32;
+    let mut _eci = ds.take_bits(8);
     if _eci & 0xc0 == 0x80 {
         if ds.bits_remaining() < 8 {
             Err(DeQRError::DataUnderflow)?
         }
-        _eci = (_eci << 8) | (ds.take_bits(8) as u32)
+        _eci = (_eci << 8) | ds.take_bits(8)
     } else if _eci & 0xe0 == 0xc0 {
         if ds.bits_remaining() < 16 {
             Err(DeQRError::DataUnderflow)?
         }
 
-        _eci = (_eci << 16) | (ds.take_bits(16) as u32)
+        _eci = (_eci << 16) | ds.take_bits(16)
     }
     Ok(())
 }
@@ -257,15 +259,14 @@ where
         let ms_b = d / 0xc0;
         let ls_b = d % 0xc0;
         let intermediate = (ms_b << 8) | ls_b;
-        let sjw = if intermediate + 0x8140 <= 0x9ffc {
+        let sjw_val = if intermediate + 0x8140 <= 0x9ffc {
             /* bytes are in the range 0x8140 to 0x9FFC */
-            (intermediate + 0x8140) as u16
+            intermediate + 0x8140
         } else {
-            (intermediate + 0xc140) as u16
+            intermediate + 0xc140
         };
-        writer
-            .write_all(&[(sjw >> 8) as u8, (sjw & 0xff) as u8])
-            .map_err(|_| DeQRError::IoError)?;
+        let sjw = u16::try_from(sjw_val).map_err(|_| DeQRError::DataOverflow)?;
+        writer.write_all(&sjw.to_be_bytes()).map_err(|_| DeQRError::IoError)?;
     }
     Ok(())
 }
@@ -285,8 +286,8 @@ where
     }
 
     for _ in 0..count {
-        let buf = &[ds.take_bits(8) as u8];
-        writer.write_all(buf).map_err(|_| DeQRError::IoError)?;
+        let byte = u8::try_from(ds.take_bits(8)).map_err(|_| DeQRError::DataOverflow)?;
+        writer.write_all(&[byte]).map_err(|_| DeQRError::IoError)?;
     }
     Ok(())
 }
@@ -327,9 +328,11 @@ fn alpha_tuple(
         Err(DeQRError::DataUnderflow)
     } else {
         let mut tuple = ds.take_bits(nbits);
-        for i in (0..digits).rev() {
-            const ALPHA_MAP: &[u8; 46] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:\x00";
-            buf[i] = ALPHA_MAP[tuple % 45];
+        const ALPHA_MAP: &[u8; 46] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:\x00";
+        for slot in buf.iter_mut().take(digits).rev() {
+            if let Some(&ch) = ALPHA_MAP.get(tuple % 45) {
+                *slot = ch;
+            }
             tuple /= 45;
         }
         Ok(())
@@ -377,8 +380,9 @@ fn numeric_tuple(
         Err(DeQRError::DataUnderflow)
     } else {
         let mut tuple = ds.take_bits(nbits);
-        for i in (0..digits).rev() {
-            buf[i] = (tuple % 10) as u8 + b'0';
+        for slot in buf.iter_mut().take(digits).rev() {
+            let digit = u8::try_from(tuple % 10).unwrap_or(0);
+            *slot = digit + b'0';
             tuple /= 10;
         }
         Ok(())
@@ -390,8 +394,8 @@ fn codestream_ecc(meta: &MetaData, ds: RawData) -> DeQRResult<CorrectedDataStrea
 
     let mut out = CorrectedDataStream { data: [0; MAX_PAYLOAD_SIZE], ptr: 0, bit_len: 0 };
 
-    let ver = &VERSION_DATA_BASE[meta.version.0];
-    let sb_ecc = &ver.ecc[meta.ecc_level as usize];
+    let ver = VERSION_DATA_BASE.get(meta.version.0).ok_or(DeQRError::InvalidVersion)?;
+    let sb_ecc = ver.ecc.get(meta.ecc_level as usize).ok_or(DeQRError::FormatEcc)?;
     let lb_ecc = RSParameters { bs: sb_ecc.bs + 1, dw: sb_ecc.dw + 1, ns: sb_ecc.ns };
 
     let lb_count = (ver.data_bytes - sb_ecc.bs * sb_ecc.ns) / (sb_ecc.bs + 1);
@@ -412,14 +416,14 @@ fn codestream_ecc(meta: &MetaData, ds: RawData) -> DeQRResult<CorrectedDataStrea
 
     for i in 0..bc {
         let ecc = if i < sb_ecc.ns { sb_ecc } else { &lb_ecc };
-        let dst = &mut out.data[dst_offset..(dst_offset + ecc.bs)];
-        let num_ec = ecc.bs - ecc.dw;
-        #[allow(clippy::needless_range_loop)]
-        for j in 0..ecc.dw {
-            dst[j] = ds.data[j * bc + i];
+        let dst =
+            out.data.get_mut(dst_offset..(dst_offset + ecc.bs)).ok_or(DeQRError::DataOverflow)?;
+        let (data_part, ec_part) = dst.split_at_mut(ecc.dw);
+        for (j, slot) in data_part.iter_mut().enumerate() {
+            *slot = *ds.data.get(j * bc + i).ok_or(DeQRError::DataUnderflow)?;
         }
-        for j in 0..num_ec {
-            dst[ecc.dw + j] = ds.data[ecc_offset + j * bc + i];
+        for (j, slot) in ec_part.iter_mut().enumerate() {
+            *slot = *ds.data.get(ecc_offset + j * bc + i).ok_or(DeQRError::DataUnderflow)?;
         }
 
         let block_had_errors = correct_block(dst, ecc, i)?;
@@ -446,7 +450,8 @@ fn correct_block(block: &mut [u8], ecc: &RSParameters, block_idx: usize) -> DeQR
     let mut sigma_deriv = [GF256::ZERO; 64];
 
     // Calculate syndromes. If all 0 there is nothing to do.
-    let s = match block_syndromes(&block[..ecc.bs], npar) {
+    let block_slice = block.get(..ecc.bs).ok_or(DeQRError::DataEcc)?;
+    let s = match block_syndromes(block_slice, npar) {
         Ok(_) => {
             crate::debug::log_ecc_correction(block_idx, ecc.bs, false, true);
             return Ok(false);
@@ -459,8 +464,10 @@ fn correct_block(block: &mut [u8], ecc: &RSParameters, block_idx: usize) -> DeQR
 
     let sigma = berlekamp_massey(&s, npar);
     /* Compute derivative of sigma */
-    for i in (1..64).step_by(2) {
-        sigma_deriv[i - 1] = sigma[i];
+    for (dst_slot, &src_val) in
+        sigma_deriv.iter_mut().step_by(2).zip(sigma.iter().skip(1).step_by(2))
+    {
+        *dst_slot = src_val;
     }
 
     /* Compute error evaluator polynomial */
@@ -479,14 +486,17 @@ fn correct_block(block: &mut [u8], ecc: &RSParameters, block_idx: usize) -> DeQR
                 return Err(DeQRError::DataEcc);
             }
             let error = omega_x / sd_x;
-            block[ecc.bs - i - 1] = (GF256(block[ecc.bs - i - 1]) + error).0;
+            if let Some(slot) = block.get_mut(ecc.bs - i - 1) {
+                *slot = (GF256(*slot) + error).0;
+            }
             corrections += 1;
         }
     }
 
     crate::debug_log!("Block {}: corrected {} byte(s)", block_idx, corrections);
 
-    match block_syndromes(&block[..ecc.bs], npar) {
+    let block_slice = block.get(..ecc.bs).ok_or(DeQRError::DataEcc)?;
+    match block_syndromes(block_slice, npar) {
         Ok(_) => {
             crate::debug::log_ecc_correction(block_idx, ecc.bs, true, true);
             Ok(true)
@@ -507,13 +517,14 @@ fn block_syndromes(block: &[u8], npar: usize) -> Result<[GF256; 64], [GF256; 64]
     let mut nonzero: bool = false;
     let mut s = [GF256::ZERO; 64];
 
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..npar {
-        for j in 0..block.len() {
-            let c = GF256(block[block.len() - 1 - j]);
-            s[i] += c * GF256::GENERATOR.pow(i * j);
+    for (i, si) in s.iter_mut().take(npar).enumerate() {
+        let mut acc = GF256::ZERO;
+        for (j, &byte) in block.iter().rev().enumerate() {
+            let c = GF256(byte);
+            acc += c * GF256::GENERATOR.pow(i * j);
         }
-        if s[i] != GF256::ZERO {
+        *si = acc;
+        if acc != GF256::ZERO {
             nonzero = true;
         }
     }
@@ -527,9 +538,8 @@ where
     let mut sum = G::ZERO;
     let mut x_pow = G::ONE;
 
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..64 {
-        sum += s[i] * x_pow;
+    for &coeff in s {
+        sum += coeff * x_pow;
         x_pow *= x;
     }
     sum
@@ -537,11 +547,9 @@ where
 
 fn eloc_poly(s: &[GF256; 64], sigma: &[GF256; 64], npar: usize) -> [GF256; 64] {
     let mut omega = [GF256::ZERO; 64];
-    for i in 0..npar {
-        let a = sigma[i];
-        for j in 0..(npar - i) {
-            let b = s[j + 1];
-            omega[i + j] += a * b;
+    for (i, &a) in sigma.iter().take(npar).enumerate() {
+        for (dst, &b) in omega.iter_mut().skip(i).zip(s.iter().skip(1)).take(npar - i) {
+            *dst += a * b;
         }
     }
     omega
@@ -562,13 +570,15 @@ where
     bs[0] = G::ONE;
     cs[0] = G::ONE;
 
-    for n in 0..n {
-        let mut d = s[n];
+    for (n, &sn) in s.iter().take(n).enumerate() {
+        let mut d = sn;
 
         // Calculate in GF(p):
         // d = s[n] + \Sum_{i=1}^{l} c[i] * s[n - i]
-        for i in 1..=l {
-            d += cs[i] * s[n - i];
+        if let Some(s_prefix) = s.get(..n) {
+            for (&ci, &sni) in cs.iter().skip(1).take(l).zip(s_prefix.iter().rev()) {
+                d += ci * sni;
+            }
         }
         // Pre-calculate d * b^-1 in GF(p)
         let mult = d / b;
@@ -600,14 +610,8 @@ where
         return;
     }
 
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..64 {
-        let p = i + shift;
-        if p >= 64 {
-            break;
-        }
-        let v = src[i];
-        dst[p] += v * c;
+    for (d, &v) in dst.iter_mut().skip(shift).zip(src.iter()) {
+        *d += v * c;
     }
 }
 
@@ -671,12 +675,14 @@ fn mask_bit(mask: u16, y: usize, x: usize) -> bool {
         5 => 0 == ((y * x) % 2 + (y * x) % 3),
         6 => ((y * x) % 2 + (y * x) % 3).is_multiple_of(2),
         7 => ((y * x) % 3 + (y + x) % 2).is_multiple_of(2),
-        _ => panic!("Unknown mask value"),
+        _ => false,
     }
 }
 
 fn reserved_cell(version: Version, i: usize, j: usize) -> bool {
-    let ver = &VERSION_DATA_BASE[version.0];
+    let Some(ver) = VERSION_DATA_BASE.get(version.0) else {
+        return true;
+    };
     let size = version.0 * 4 + 17;
 
     /* Finder + format: top left */
@@ -766,10 +772,12 @@ fn read_format(code: &dyn BitGrid) -> DeQRResult<MetaData> {
 
     crate::debug_log!("Reading format bits from primary location:");
     let mut format_bits_str = String::new();
-    for i in (0..15).rev() {
-        let bit = code.bit(YS[i], XS[i]);
-        format = (format << 1) | bit as u16;
-        format_bits_str.push(if bit { '1' } else { '0' });
+    for (&y, &x) in YS.iter().zip(XS.iter()).rev() {
+        let bit = code.bit(y, x);
+        format = (format << 1) | u16::from(bit);
+        if crate::debug::is_debug_enabled() {
+            format_bits_str.push(if bit { '1' } else { '0' });
+        }
     }
     crate::debug_log!("  Raw format bits: {} (0x{:04X})", format_bits_str, format);
 
@@ -832,14 +840,13 @@ fn format_syndromes(u: u16) -> Result<[GF16; 64], [GF16; 64]> {
     let mut result = [GF16(0); 64];
     let mut nonzero = false;
 
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..6 {
+    for (i, slot) in result.iter_mut().take(6).enumerate() {
         for j in 0..15 {
             if u & (1 << j) != 0 {
-                result[i] += GF16::GENERATOR.pow((i + 1) * j);
+                *slot += GF16::GENERATOR.pow((i + 1) * j);
             }
         }
-        if result[i].0 != 0 {
+        if slot.0 != 0 {
             nonzero = true;
         }
     }
@@ -850,6 +857,14 @@ fn format_syndromes(u: u16) -> Result<[GF16; 64], [GF16; 64]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_mask(mask: u16, test: &[[u8; 7]; 7]) {
+        for (y, row) in test.iter().enumerate() {
+            for (x, &expected) in row.iter().enumerate() {
+                assert_eq!(expected != 0, mask_bit(mask, y, x));
+            }
+        }
+    }
 
     #[test]
     fn test_mask_0() {
@@ -862,12 +877,7 @@ mod tests {
             [0, 1, 0, 1, 0, 1, 0],
             [1, 0, 1, 0, 1, 0, 1],
         ];
-
-        for x in 0..7 {
-            for y in 0..7 {
-                assert_eq!(test[y][x] != 0, mask_bit(0, y, x));
-            }
-        }
+        assert_mask(0, &test);
     }
 
     #[test]
@@ -881,12 +891,7 @@ mod tests {
             [0, 0, 0, 0, 0, 0, 0],
             [1, 1, 1, 1, 1, 1, 1],
         ];
-
-        for x in 0..7 {
-            for y in 0..7 {
-                assert_eq!(test[y][x] != 0, mask_bit(1, y, x));
-            }
-        }
+        assert_mask(1, &test);
     }
 
     #[test]
@@ -900,12 +905,7 @@ mod tests {
             [1, 0, 0, 1, 0, 0, 1],
             [1, 0, 0, 1, 0, 0, 1],
         ];
-
-        for x in 0..7 {
-            for y in 0..7 {
-                assert_eq!(test[y][x] != 0, mask_bit(2, y, x));
-            }
-        }
+        assert_mask(2, &test);
     }
 
     #[test]
@@ -919,12 +919,7 @@ mod tests {
             [0, 1, 0, 0, 1, 0, 0],
             [1, 0, 0, 1, 0, 0, 1],
         ];
-
-        for x in 0..7 {
-            for y in 0..7 {
-                assert_eq!(test[y][x] != 0, mask_bit(3, y, x));
-            }
-        }
+        assert_mask(3, &test);
     }
 
     #[test]
@@ -938,12 +933,7 @@ mod tests {
             [1, 1, 1, 0, 0, 0, 1],
             [0, 0, 0, 1, 1, 1, 0],
         ];
-
-        for x in 0..7 {
-            for y in 0..7 {
-                assert_eq!(test[y][x] != 0, mask_bit(4, y, x));
-            }
-        }
+        assert_mask(4, &test);
     }
 
     #[test]
@@ -957,12 +947,7 @@ mod tests {
             [1, 0, 0, 0, 0, 0, 1],
             [1, 1, 1, 1, 1, 1, 1],
         ];
-
-        for x in 0..7 {
-            for y in 0..7 {
-                assert_eq!(test[y][x] != 0, mask_bit(5, y, x));
-            }
-        }
+        assert_mask(5, &test);
     }
 
     #[test]
@@ -976,12 +961,7 @@ mod tests {
             [1, 0, 0, 0, 1, 1, 1],
             [1, 1, 1, 1, 1, 1, 1],
         ];
-
-        for x in 0..7 {
-            for y in 0..7 {
-                assert_eq!(test[y][x] != 0, mask_bit(6, y, x));
-            }
-        }
+        assert_mask(6, &test);
     }
 
     #[test]
@@ -995,11 +975,6 @@ mod tests {
             [0, 1, 1, 1, 0, 0, 0],
             [1, 0, 1, 0, 1, 0, 1],
         ];
-
-        for x in 0..7 {
-            for y in 0..7 {
-                assert_eq!(test[y][x] != 0, mask_bit(7, y, x));
-            }
-        }
+        assert_mask(7, &test);
     }
 }

@@ -210,26 +210,26 @@ where
             let origin_x = p_00.x as f64;
             let origin_y = p_00.y as f64;
 
-            let p_tl = Point { x: origin_x.round() as i32, y: origin_y.round() as i32 };
+            let p_tl = Point { x: round_to_i32(origin_x), y: round_to_i32(origin_y) };
             let p_tr = Point {
-                x: (origin_x + (width as f64) * ux).round() as i32,
-                y: (origin_y + (width as f64) * uy).round() as i32,
+                x: round_to_i32(origin_x + (width as f64) * ux),
+                y: round_to_i32(origin_y + (width as f64) * uy),
             };
             let p_br = Point {
-                x: (origin_x + (width as f64) * ux + (height as f64) * vx).round() as i32,
-                y: (origin_y + (width as f64) * uy + (height as f64) * vy).round() as i32,
+                x: round_to_i32(origin_x + (width as f64) * ux + (height as f64) * vx),
+                y: round_to_i32(origin_y + (width as f64) * uy + (height as f64) * vy),
             };
             let p_bl = Point {
-                x: (origin_x + (height as f64) * vx).round() as i32,
-                y: (origin_y + (height as f64) * vy).round() as i32,
+                x: round_to_i32(origin_x + (height as f64) * vx),
+                y: round_to_i32(origin_y + (height as f64) * vy),
             };
 
             let corners = [p_tl, p_tr, p_br, p_bl];
 
             // Validate corners are reasonable (all within image bounds or slightly outside)
-            let img_w = img.width() as i32;
-            let img_h = img.height() as i32;
-            let margin = (main.module_size * 10.0) as i32;
+            let img_w = i32::try_from(img.width()).unwrap_or(i32::MAX);
+            let img_h = i32::try_from(img.height()).unwrap_or(i32::MAX);
+            let margin = trunc_to_i32(main.module_size * 10.0);
 
             let corners_valid = corners.iter().all(|c| {
                 c.x >= -margin && c.x <= img_w + margin && c.y >= -margin && c.y <= img_h + margin
@@ -388,8 +388,7 @@ where
         if let Some(corrected) = correct_rmqr_format_pattern(read_bits, false) {
             let data = extract_format_data(corrected, false);
             let version_idx = (data & 0x1F) as usize;
-            if version_idx < RMQR_VERSION_DATA.len() {
-                let info = &RMQR_VERSION_DATA[version_idx];
+            if let Some(info) = RMQR_VERSION_DATA.get(version_idx) {
                 crate::debug_log!(
                     "[rMQR] Rot {} matched version {} ({}x{}), raw={:05X} corrected={:05X}",
                     rotation,
@@ -424,6 +423,33 @@ fn get_rotated_corners(corners: &[Point; 4], rotation: usize) -> [Point; 4] {
     }
 }
 
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "image-space coordinates and margins are bounded within i32 range"
+)]
+fn round_to_i32(v: f64) -> i32 {
+    v.round() as i32
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "image-space margins are bounded within i32 range"
+)]
+fn trunc_to_i32(v: f64) -> i32 {
+    v as i32
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "caller checks non-negative bounds before indexing image pixels"
+)]
+fn trunc_nonneg_to_usize(v: f64) -> usize {
+    v as usize
+}
+
 fn get_pixel_safe<S>(img: &PreparedImage<S>, x: f64, y: f64) -> u32
 where
     S: ImageBuffer,
@@ -431,8 +457,8 @@ where
     if x < 0.0 || y < 0.0 {
         return 0;
     }
-    let ix = x as usize;
-    let iy = y as usize;
+    let ix = trunc_nonneg_to_usize(x);
+    let iy = trunc_nonneg_to_usize(y);
     if ix >= img.width() || iy >= img.height() {
         return 0;
     }
@@ -440,9 +466,9 @@ where
 }
 
 fn create_virtual_sub_pattern(x: f64, y: f64, ms: f64) -> RmqrSubPattern {
-    let half_sz = (ms * 2.5).round() as i32;
-    let cx = x.round() as i32;
-    let cy = y.round() as i32;
+    let half_sz = round_to_i32(ms * 2.5);
+    let cx = round_to_i32(x);
+    let cy = round_to_i32(y);
 
     let corners = [
         Point { x: cx - half_sz, y: cy - half_sz },

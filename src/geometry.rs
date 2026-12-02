@@ -56,6 +56,10 @@ impl Perspective {
         debug_assert!(x >= i32::MIN as f64);
         debug_assert!(y <= i32::MAX as f64);
         debug_assert!(y >= i32::MIN as f64);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "rounded perspective coordinates stay within i32 image bounds"
+        )]
         Point { x: x as i32, y: y as i32 }
     }
 
@@ -175,27 +179,27 @@ mod tests {
         let right = Point { x: 300, y: 100 };
 
         let scan_up = BresenhamScan::new(&middle, &up);
-        for (i, p) in scan_up.enumerate() {
-            assert_eq!(100 + i as i32, p.y);
+        for (i, p) in (0i32..).zip(scan_up) {
+            assert_eq!(100 + i, p.y);
             assert_eq!(100, p.x);
         }
 
         let scan_down = BresenhamScan::new(&up, &middle);
-        for (i, p) in scan_down.enumerate() {
-            assert_eq!(200 - i as i32, p.y);
+        for (i, p) in (0i32..).zip(scan_down) {
+            assert_eq!(200 - i, p.y);
             assert_eq!(100, p.x);
         }
 
         let scan_right = BresenhamScan::new(&middle, &right);
-        for (i, p) in scan_right.enumerate() {
+        for (i, p) in (0i32..).zip(scan_right) {
             assert_eq!(100, p.y);
-            assert_eq!(100 + i as i32, p.x);
+            assert_eq!(100 + i, p.x);
         }
 
         let scan_right = BresenhamScan::new(&right, &middle);
-        for (i, p) in scan_right.enumerate() {
+        for (i, p) in (0i32..).zip(scan_right) {
             assert_eq!(100, p.y);
-            assert_eq!(300 - i as i32, p.x);
+            assert_eq!(300 - i, p.x);
         }
     }
 

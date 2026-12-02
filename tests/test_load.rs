@@ -2,20 +2,28 @@
 
 use rrmqr::{BitGrid, PreparedImage};
 
-fn test_data(buffer: &[u8]) -> PreparedImage<image::GrayImage> {
-    let img = image::load_from_memory(buffer).unwrap().to_luma8();
+fn test_data(buffer: &[u8]) -> Result<PreparedImage<image::GrayImage>, Box<dyn std::error::Error>> {
+    let img = image::load_from_memory(buffer)?.to_luma8();
 
-    PreparedImage::prepare(img)
+    Ok(PreparedImage::prepare(img))
+}
+
+fn assert_grid_matches<const N: usize, G: BitGrid>(grid: &G, expected: &[[u8; N]; N]) {
+    assert_eq!(N, grid.size());
+    for (y, row) in expected.iter().enumerate() {
+        for (x, &cell) in row.iter().enumerate() {
+            assert_eq!(cell == 1, grid.bit(y, x));
+        }
+    }
 }
 
 #[test]
-fn test_small_rqrr() {
+fn test_small_rqrr() -> Result<(), Box<dyn std::error::Error>> {
     let buffer = include_bytes!("data/rqrr.gif");
-    let mut img = test_data(buffer);
+    let mut img = test_data(buffer)?;
     let mut grids = img.detect_grids();
     assert_eq!(1, grids.len());
-    let c = grids.pop().unwrap();
-    assert_eq!(21, c.grid.size());
+    let c = grids.pop().ok_or("expected 1 grid")?;
     let cmp = [
         [1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1],
         [1, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1],
@@ -40,22 +48,18 @@ fn test_small_rqrr() {
         [1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1],
     ];
 
-    for x in 0..c.grid.size() {
-        for y in 0..c.grid.size() {
-            assert_eq!(cmp[y][x] == 1, c.grid.bit(y, x))
-        }
-    }
+    assert_grid_matches(&c.grid, &cmp);
+    Ok(())
 }
 
 #[test]
-fn test_small_github() {
+fn test_small_github() -> Result<(), Box<dyn std::error::Error>> {
     let buffer = include_bytes!("data/github.gif");
-    let mut img = test_data(buffer);
+    let mut img = test_data(buffer)?;
     let mut grids = img.detect_grids();
 
     assert_eq!(1, grids.len());
-    let c = grids.pop().unwrap();
-    assert_eq!(29, c.grid.size());
+    let c = grids.pop().ok_or("expected 1 grid")?;
 
     let cmp = [
         [1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1],
@@ -89,22 +93,18 @@ fn test_small_github() {
         [1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 0, 0, 1, 1],
     ];
 
-    for x in 0..c.grid.size() {
-        for y in 0..c.grid.size() {
-            assert_eq!(cmp[y][x] == 1, c.grid.bit(y, x))
-        }
-    }
+    assert_grid_matches(&c.grid, &cmp);
+    Ok(())
 }
 
 #[test]
-fn test_small_number() {
+fn test_small_number() -> Result<(), Box<dyn std::error::Error>> {
     let buffer = include_bytes!("data/number.gif");
-    let mut img = test_data(buffer);
+    let mut img = test_data(buffer)?;
     let mut grids = img.detect_grids();
 
     assert_eq!(1, grids.len());
-    let c = grids.pop().unwrap();
-    assert_eq!(29, c.grid.size());
+    let c = grids.pop().ok_or("expected 1 grid")?;
     let cmp = [
         [1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1],
         [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1],
@@ -137,26 +137,24 @@ fn test_small_number() {
         [1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0],
     ];
 
-    for x in 0..c.grid.size() {
-        for y in 0..c.grid.size() {
-            assert_eq!(cmp[y][x] == 1, c.grid.bit(y, x))
-        }
-    }
+    assert_grid_matches(&c.grid, &cmp);
+    Ok(())
 }
 
 #[test]
-fn test_out_of_bound_grids() {
+fn test_out_of_bound_grids() -> Result<(), Box<dyn std::error::Error>> {
     let buffer = include_bytes!("data/rqrr_incomplete.gif");
-    let mut img = test_data(buffer);
+    let mut img = test_data(buffer)?;
     let mut grids = img.detect_grids();
 
     assert_eq!(1, grids.len());
-    let c = grids.pop().unwrap();
+    let c = grids.pop().ok_or("expected 1 grid")?;
     assert_eq!(21, c.grid.size());
 
-    let (meta, data) = c.decode().unwrap();
+    let (meta, data) = c.decode()?;
     assert_eq!(meta.ecc_level, 0);
     assert_eq!(meta.mask, 0);
     assert_eq!(meta.version, rrmqr::Version(1));
     assert_eq!(data, "rqrr");
+    Ok(())
 }

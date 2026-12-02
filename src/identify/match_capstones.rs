@@ -19,9 +19,13 @@ pub fn find_and_rank_possible_neighbors(capstones: &[CapStone], idx: usize) -> V
     let (hlist, vlist) = find_possible_neighbors(capstones, idx);
 
     // Log neighbor lists for debugging
-    let hlist_debug: Vec<(usize, f64)> = hlist.iter().map(|n| (n.index, n.distance)).collect();
-    let vlist_debug: Vec<(usize, f64)> = vlist.iter().map(|n| (n.index, n.distance)).collect();
-    crate::debug::log_neighbor_search(idx, &capstones[idx], &hlist_debug, &vlist_debug);
+    if crate::debug::is_debug_enabled()
+        && let Some(cap) = capstones.get(idx)
+    {
+        let hlist_debug: Vec<(usize, f64)> = hlist.iter().map(|n| (n.index, n.distance)).collect();
+        let vlist_debug: Vec<(usize, f64)> = vlist.iter().map(|n| (n.index, n.distance)).collect();
+        crate::debug::log_neighbor_search(idx, cap, &hlist_debug, &vlist_debug);
+    }
 
     let mut res = Vec::new();
     struct NeighborSet {
@@ -58,9 +62,7 @@ pub fn find_and_rank_possible_neighbors(capstones: &[CapStone], idx: usize) -> V
         }
     }
 
-    res.sort_unstable_by(|a, b| {
-        (a.score).partial_cmp(&(b.score)).expect("Neighbor distance should never cause a div by 0")
-    });
+    res.sort_unstable_by(|a, b| a.score.total_cmp(&b.score));
 
     let pairs: Vec<(usize, usize)> = res.iter().map(|n| (n.h_index, n.v_index)).collect();
     crate::debug_log!("Found {} viable neighbor pairs for capstone {}", pairs.len(), idx);
@@ -69,7 +71,9 @@ pub fn find_and_rank_possible_neighbors(capstones: &[CapStone], idx: usize) -> V
 }
 
 fn find_possible_neighbors(capstones: &[CapStone], idx: usize) -> (Vec<Neighbor>, Vec<Neighbor>) {
-    let cap = &capstones[idx];
+    let Some(cap) = capstones.get(idx) else {
+        return (Vec::new(), Vec::new());
+    };
     let mut hlist = Vec::new();
     let mut vlist = Vec::new();
 
@@ -83,13 +87,10 @@ fn find_possible_neighbors(capstones: &[CapStone], idx: usize) -> (Vec<Neighbor>
     /* Look for potential neighbours by examining the relative gradients
      * from this capstone to others.
      */
-    #[allow(clippy::needless_range_loop)]
-    for others_idx in 0..capstones.len() {
+    for (others_idx, cmp_cap) in capstones.iter().enumerate() {
         if others_idx == idx {
             continue;
         }
-
-        let cmp_cap = &capstones[others_idx];
 
         let (mut u, mut v) = cap.c.unmap(&cmp_cap.center);
         u = (u - 3.5f64).abs();

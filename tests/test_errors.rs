@@ -18,8 +18,8 @@ impl Write for BrokenWriter {
 }
 
 #[test]
-fn test_io_error() {
-    let img = image::open("tests/data/errors/io_error.png").unwrap().to_luma8();
+fn test_io_error() -> Result<(), Box<dyn std::error::Error>> {
+    let img = image::open("tests/data/errors/io_error.png")?.to_luma8();
 
     let mut search_img = PreparedImage::prepare(img);
     let grids = search_img.detect_grids();
@@ -28,64 +28,64 @@ fn test_io_error() {
 
     let writer = BrokenWriter {};
 
-    let result = grids[0].decode_to(writer);
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert_eq!(err, DeQRError::IoError);
+    let grid = grids.first().ok_or("expected 1 grid")?;
+    let result = grid.decode_to(writer);
+    assert_eq!(result.err(), Some(DeQRError::IoError));
+    Ok(())
 }
 
 #[test]
-fn test_invalid_version() {
-    let img = image::open("tests/data/errors/invalid_version.gif").unwrap().to_luma8();
+fn test_invalid_version() -> Result<(), Box<dyn std::error::Error>> {
+    let img = image::open("tests/data/errors/invalid_version.gif")?.to_luma8();
 
     let mut search_img = PreparedImage::prepare(img);
     let grids = search_img.detect_grids();
     assert_eq!(grids.len(), 0);
+    Ok(())
 }
 
 #[test]
-fn test_format_ecc() {
-    let img = image::open("tests/data/errors/format_ecc.png").unwrap().to_luma8();
+fn test_format_ecc() -> Result<(), Box<dyn std::error::Error>> {
+    let img = image::open("tests/data/errors/format_ecc.png")?.to_luma8();
 
     let mut search_img = PreparedImage::prepare(img);
     let grids = search_img.detect_grids();
     assert_eq!(grids.len(), 1);
 
-    let decoded = grids[0].decode();
+    let grid = grids.first().ok_or("expected 1 grid")?;
+    let decoded = grid.decode();
     println!("{:?}", decoded);
-    assert!(decoded.is_err());
-
-    let err = decoded.unwrap_err();
-    assert_eq!(err, DeQRError::FormatEcc);
+    assert_eq!(decoded.err(), Some(DeQRError::FormatEcc));
+    Ok(())
 }
 
 #[test]
-fn test_data_ecc() {
-    let img = image::open("tests/data/errors/data_ecc.png").unwrap().to_luma8();
+fn test_data_ecc() -> Result<(), Box<dyn std::error::Error>> {
+    let img = image::open("tests/data/errors/data_ecc.png")?.to_luma8();
 
     let mut search_img = PreparedImage::prepare(img);
     let grids = search_img.detect_grids();
     assert_eq!(grids.len(), 1);
 
-    let decoded = grids[0].decode();
+    let grid = grids.first().ok_or("expected 1 grid")?;
+    let decoded = grid.decode();
     println!("{:?}", decoded);
-    assert!(decoded.is_err());
-
-    let err = decoded.unwrap_err();
-    assert_eq!(err, DeQRError::DataEcc);
+    assert_eq!(decoded.err(), Some(DeQRError::DataEcc));
+    Ok(())
 }
 
 #[test]
-fn test_should_not_panic() {
-    let img = image::open("tests/data/errors/should-not-panic-1.jpg").unwrap().to_luma8();
+fn test_should_not_panic() -> Result<(), Box<dyn std::error::Error>> {
+    let img = image::open("tests/data/errors/should-not-panic-1.jpg")?.to_luma8();
 
     let mut search_img = PreparedImage::prepare(img);
     let _ = search_img.detect_grids();
 
-    let img = image::open("tests/data/errors/should-not-panic-2.jpg").unwrap().to_luma8();
+    let img = image::open("tests/data/errors/should-not-panic-2.jpg")?.to_luma8();
 
     let mut search_img = PreparedImage::prepare(img);
     let _ = search_img.detect_grids();
+    Ok(())
 }
 
 // As of commit 956686877c964731559463dc645aa14e44e691b3, the following elements

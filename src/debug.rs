@@ -4,7 +4,10 @@
 //! detection failures, including perspective correction, capstone detection,
 //! ECC info, and decoded grid visualization.
 
-use std::fmt::Write as FmtWrite;
+use std::{
+    fmt::Write as FmtWrite,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use crate::{
     BitGrid, CapStone, MetaData, Point,
@@ -16,52 +19,53 @@ use crate::{
 
 /// Debug configuration - set to true to enable various debug outputs
 pub struct DebugConfig {
-    pub enabled: bool,
-    pub log_capstones: bool,
-    pub log_perspective: bool,
-    pub log_timing: bool,
-    pub log_alignment: bool,
-    pub log_format: bool,
-    pub log_ecc: bool,
-    pub log_data_bits: bool,
-    pub log_grid_ascii: bool,
-    pub log_raw_binary: bool,
+    pub enabled: AtomicBool,
+    pub log_capstones: AtomicBool,
+    pub log_perspective: AtomicBool,
+    pub log_timing: AtomicBool,
+    pub log_alignment: AtomicBool,
+    pub log_format: AtomicBool,
+    pub log_ecc: AtomicBool,
+    pub log_data_bits: AtomicBool,
+    pub log_grid_ascii: AtomicBool,
+    pub log_raw_binary: AtomicBool,
 }
 
 impl Default for DebugConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
-            log_capstones: true,
-            log_perspective: true,
-            log_timing: true,
-            log_alignment: true,
-            log_format: true,
-            log_ecc: true,
-            log_data_bits: true,
-            log_grid_ascii: true,
-            log_raw_binary: true,
+            enabled: AtomicBool::new(true),
+            log_capstones: AtomicBool::new(true),
+            log_perspective: AtomicBool::new(true),
+            log_timing: AtomicBool::new(true),
+            log_alignment: AtomicBool::new(true),
+            log_format: AtomicBool::new(true),
+            log_ecc: AtomicBool::new(true),
+            log_data_bits: AtomicBool::new(true),
+            log_grid_ascii: AtomicBool::new(true),
+            log_raw_binary: AtomicBool::new(true),
         }
     }
 }
 
-/// Global debug configuration - can be modified at runtime
-pub static mut DEBUG_CONFIG: DebugConfig = DebugConfig {
-    enabled: true,
-    log_capstones: true,
-    log_perspective: true,
-    log_timing: true,
-    log_alignment: true,
-    log_format: true,
-    log_ecc: true,
-    log_data_bits: true,
-    log_grid_ascii: true,
-    log_raw_binary: true,
+/// Global debug configuration - can be modified safely at runtime
+pub static DEBUG_CONFIG: DebugConfig = DebugConfig {
+    enabled: AtomicBool::new(true),
+    log_capstones: AtomicBool::new(true),
+    log_perspective: AtomicBool::new(true),
+    log_timing: AtomicBool::new(true),
+    log_alignment: AtomicBool::new(true),
+    log_format: AtomicBool::new(true),
+    log_ecc: AtomicBool::new(true),
+    log_data_bits: AtomicBool::new(true),
+    log_grid_ascii: AtomicBool::new(true),
+    log_raw_binary: AtomicBool::new(true),
 };
 
 /// Check if debug is enabled
+#[inline]
 pub fn is_debug_enabled() -> bool {
-    unsafe { DEBUG_CONFIG.enabled }
+    DEBUG_CONFIG.enabled.load(Ordering::Relaxed)
 }
 
 /// Macro for conditional debug logging
@@ -79,10 +83,8 @@ pub fn log_capstones(capstones: &[CapStone]) {
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_capstones {
-            return;
-        }
+    if !DEBUG_CONFIG.log_capstones.load(Ordering::Relaxed) {
+        return;
     }
 
     eprintln!("\n[QR-DEBUG] ========== CAPSTONE DETECTION ==========");
@@ -111,10 +113,8 @@ pub fn log_capstone_group(group: &CapStoneGroup, idx: usize, pair: (usize, usize
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_capstones {
-            return;
-        }
+    if !DEBUG_CONFIG.log_capstones.load(Ordering::Relaxed) {
+        return;
     }
 
     eprintln!("\n[QR-DEBUG] ========== CAPSTONE GROUPING ==========");
@@ -144,10 +144,8 @@ pub fn log_clockwise_check(was_swapped: bool, h0: &Point, hd: &Point) {
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_capstones {
-            return;
-        }
+    if !DEBUG_CONFIG.log_capstones.load(Ordering::Relaxed) {
+        return;
     }
 
     eprintln!("\n[QR-DEBUG] ========== ORIENTATION CHECK ==========");
@@ -166,10 +164,8 @@ pub fn log_capstone_rotation(cap_name: &str, best_idx: usize, corners: &[Point; 
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_capstones {
-            return;
-        }
+    if !DEBUG_CONFIG.log_capstones.load(Ordering::Relaxed) {
+        return;
     }
 
     eprintln!("[QR-DEBUG] Capstone {} rotated by {} positions", cap_name, best_idx);
@@ -184,10 +180,8 @@ pub fn log_timing_pattern(hscan: usize, vscan: usize, grid_size: usize) {
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_timing {
-            return;
-        }
+    if !DEBUG_CONFIG.log_timing.load(Ordering::Relaxed) {
+        return;
     }
 
     eprintln!("\n[QR-DEBUG] ========== TIMING PATTERN ==========");
@@ -204,10 +198,8 @@ pub fn log_alignment_search(initial_estimate: &Point, found: Option<&Point>, siz
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_alignment {
-            return;
-        }
+    if !DEBUG_CONFIG.log_alignment.load(Ordering::Relaxed) {
+        return;
     }
 
     eprintln!("\n[QR-DEBUG] ========== ALIGNMENT PATTERN ==========");
@@ -241,10 +233,8 @@ pub fn log_perspective(perspective: &Perspective, grid_size: usize, stage: &str)
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_perspective {
-            return;
-        }
+    if !DEBUG_CONFIG.log_perspective.load(Ordering::Relaxed) {
+        return;
     }
 
     eprintln!("\n[QR-DEBUG] ========== PERSPECTIVE ({}) ==========", stage);
@@ -280,10 +270,8 @@ pub fn log_jiggle_perspective(initial_fitness: i32, final_fitness: i32, pass: us
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_perspective {
-            return;
-        }
+    if !DEBUG_CONFIG.log_perspective.load(Ordering::Relaxed) {
+        return;
     }
 
     eprintln!(
@@ -297,10 +285,8 @@ pub fn log_format_info(format_raw: u16, format_corrected: Result<u16, &str>, loc
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_format {
-            return;
-        }
+    if !DEBUG_CONFIG.log_format.load(Ordering::Relaxed) {
+        return;
     }
 
     eprintln!("\n[QR-DEBUG] ========== FORMAT INFO ({}) ==========", location);
@@ -334,10 +320,8 @@ pub fn log_metadata(meta: &MetaData) {
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_format {
-            return;
-        }
+    if !DEBUG_CONFIG.log_format.load(Ordering::Relaxed) {
+        return;
     }
 
     let ecc_names = ["M (~15%)", "L (~7%)", "H (~30%)", "Q (~25%)"];
@@ -356,9 +340,11 @@ pub fn log_metadata(meta: &MetaData) {
     );
     eprintln!("[QR-DEBUG] Mask Pattern: {}", meta.mask);
 
-    if meta.version.0 > 0 && meta.version.0 <= 40 {
-        let ver = &VERSION_DATA_BASE[meta.version.0];
-        let ecc_params = &ver.ecc[meta.ecc_level as usize];
+    if meta.version.0 > 0
+        && meta.version.0 <= 40
+        && let Some(ver) = VERSION_DATA_BASE.get(meta.version.0)
+        && let Some(ecc_params) = ver.ecc.get(meta.ecc_level as usize)
+    {
         eprintln!("[QR-DEBUG] Data bytes total: {}", ver.data_bytes);
         eprintln!("[QR-DEBUG] ECC parameters:");
         eprintln!("[QR-DEBUG]   Block size (bs): {}", ecc_params.bs);
@@ -382,10 +368,8 @@ pub fn log_ecc_correction(
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_ecc {
-            return;
-        }
+    if !DEBUG_CONFIG.log_ecc.load(Ordering::Relaxed) {
+        return;
     }
 
     if syndromes_nonzero {
@@ -403,10 +387,8 @@ pub fn log_raw_data(data: &[u8], bit_len: usize) {
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_raw_binary {
-            return;
-        }
+    if !DEBUG_CONFIG.log_raw_binary.load(Ordering::Relaxed) {
+        return;
     }
 
     eprintln!("\n[QR-DEBUG] ========== RAW DATA STREAM ==========");
@@ -419,7 +401,7 @@ pub fn log_raw_data(data: &[u8], bit_len: usize) {
 
     let mut hex_line = String::new();
     for (i, byte) in data.iter().take(bytes_to_show).enumerate() {
-        write!(hex_line, "{:02X} ", byte).unwrap();
+        let _ = write!(hex_line, "{:02X} ", byte);
         if (i + 1) % 16 == 0 {
             eprintln!("[QR-DEBUG]   {}", hex_line);
             hex_line.clear();
@@ -430,8 +412,10 @@ pub fn log_raw_data(data: &[u8], bit_len: usize) {
     }
 
     // Show first 4 bits (mode indicator) decoded
-    if bit_len >= 4 {
-        let mode = (data[0] >> 4) & 0x0F;
+    if bit_len >= 4
+        && let Some(&first_byte) = data.first()
+    {
+        let mode = (first_byte >> 4) & 0x0F;
         let mode_name = match mode {
             0 => "Terminator",
             1 => "Numeric",
@@ -450,10 +434,8 @@ pub fn log_grid_ascii<G: BitGrid + ?Sized>(grid: &G, meta: Option<&MetaData>) {
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_grid_ascii {
-            return;
-        }
+    if !DEBUG_CONFIG.log_grid_ascii.load(Ordering::Relaxed) {
+        return;
     }
 
     let size = grid.size();
@@ -509,10 +491,8 @@ pub fn log_grid_binary<G: BitGrid + ?Sized>(grid: &G) {
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_raw_binary {
-            return;
-        }
+    if !DEBUG_CONFIG.log_raw_binary.load(Ordering::Relaxed) {
+        return;
     }
 
     let size = grid.size();
@@ -526,8 +506,10 @@ pub fn log_grid_binary<G: BitGrid + ?Sized>(grid: &G) {
     for y in 0..size {
         for x in 0..size {
             let bit_idx = y * size + x;
-            if grid.bit(y, x) {
-                bytes[bit_idx / 8] |= 1 << (7 - (bit_idx % 8));
+            if grid.bit(y, x)
+                && let Some(slot) = bytes.get_mut(bit_idx / 8)
+            {
+                *slot |= 1 << (7 - (bit_idx % 8));
             }
         }
     }
@@ -569,10 +551,8 @@ pub fn log_neighbor_search(
     if !is_debug_enabled() {
         return;
     }
-    unsafe {
-        if !DEBUG_CONFIG.log_capstones {
-            return;
-        }
+    if !DEBUG_CONFIG.log_capstones.load(Ordering::Relaxed) {
+        return;
     }
 
     eprintln!("\n[QR-DEBUG] ========== NEIGHBOR SEARCH (Capstone {}) ==========", idx);
@@ -641,19 +621,21 @@ pub fn save_grid_image<G: BitGrid>(grid: &G, path: &str) {
     }
 
     let size = grid.size();
-    let scale = 10; // 10x scale for visibility
-    let mut img = image::GrayImage::new((size * scale) as u32, (size * scale) as u32);
+    let scale = 10u32; // 10x scale for visibility
+    let Some(img_dim) = u32::try_from(size).ok().and_then(|s| s.checked_mul(scale)) else {
+        eprintln!("[QR-DEBUG] Grid too large to save as image: {}x{}", size, size);
+        return;
+    };
+    let mut img = image::GrayImage::new(img_dim, img_dim);
 
-    for y in 0..size {
-        for x in 0..size {
+    for (y_u32, y) in (0u32..).zip(0..size) {
+        let base_y = y_u32 * scale;
+        for (x_u32, x) in (0u32..).zip(0..size) {
+            let base_x = x_u32 * scale;
             let color = if grid.bit(y, x) { 0u8 } else { 255u8 };
             for dy in 0..scale {
                 for dx in 0..scale {
-                    img.put_pixel(
-                        (x * scale + dx) as u32,
-                        (y * scale + dy) as u32,
-                        image::Luma([color]),
-                    );
+                    img.put_pixel(base_x + dx, base_y + dy, image::Luma([color]));
                 }
             }
         }
@@ -668,25 +650,21 @@ pub fn save_grid_image<G: BitGrid>(grid: &G, path: &str) {
 
 /// Enable all debug output
 pub fn enable_debug() {
-    unsafe {
-        DEBUG_CONFIG.enabled = true;
-        DEBUG_CONFIG.log_capstones = true;
-        DEBUG_CONFIG.log_perspective = true;
-        DEBUG_CONFIG.log_timing = true;
-        DEBUG_CONFIG.log_alignment = true;
-        DEBUG_CONFIG.log_format = true;
-        DEBUG_CONFIG.log_ecc = true;
-        DEBUG_CONFIG.log_data_bits = true;
-        DEBUG_CONFIG.log_grid_ascii = true;
-        DEBUG_CONFIG.log_raw_binary = true;
-    }
+    DEBUG_CONFIG.enabled.store(true, Ordering::Relaxed);
+    DEBUG_CONFIG.log_capstones.store(true, Ordering::Relaxed);
+    DEBUG_CONFIG.log_perspective.store(true, Ordering::Relaxed);
+    DEBUG_CONFIG.log_timing.store(true, Ordering::Relaxed);
+    DEBUG_CONFIG.log_alignment.store(true, Ordering::Relaxed);
+    DEBUG_CONFIG.log_format.store(true, Ordering::Relaxed);
+    DEBUG_CONFIG.log_ecc.store(true, Ordering::Relaxed);
+    DEBUG_CONFIG.log_data_bits.store(true, Ordering::Relaxed);
+    DEBUG_CONFIG.log_grid_ascii.store(true, Ordering::Relaxed);
+    DEBUG_CONFIG.log_raw_binary.store(true, Ordering::Relaxed);
 }
 
 /// Disable all debug output
 pub fn disable_debug() {
-    unsafe {
-        DEBUG_CONFIG.enabled = false;
-    }
+    DEBUG_CONFIG.enabled.store(false, Ordering::Relaxed);
 }
 
 // ============================================================================

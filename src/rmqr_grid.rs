@@ -165,12 +165,12 @@ impl RmqrGridLocation {
         let mut refined_corners = region.corners;
 
         // TR is corner 1
-        refined_corners[1].x = (refined_corners[1].x as f64 + shift_x).round() as i32;
-        refined_corners[1].y = (refined_corners[1].y as f64 + shift_y).round() as i32;
+        refined_corners[1].x = round_to_i32(refined_corners[1].x as f64 + shift_x);
+        refined_corners[1].y = round_to_i32(refined_corners[1].y as f64 + shift_y);
 
         // BR is corner 2
-        refined_corners[2].x = (refined_corners[2].x as f64 + shift_x).round() as i32;
-        refined_corners[2].y = (refined_corners[2].y as f64 + shift_y).round() as i32;
+        refined_corners[2].x = round_to_i32(refined_corners[2].x as f64 + shift_x);
+        refined_corners[2].y = round_to_i32(refined_corners[2].y as f64 + shift_y);
 
         if shift_x.abs() > 2.0 || shift_y.abs() > 2.0 {
             crate::debug_log!(
@@ -409,7 +409,8 @@ where
                     // Safe Check
                     if px >= 0.0 && py >= 0.0 && px < img.width() as f64 && py < img.height() as f64
                     {
-                        let is_black = img.get_pixel_byte(px as usize, py as usize) != 0;
+                        let is_black =
+                            img.get_pixel_byte(trunc_to_usize(px), trunc_to_usize(py)) != 0;
 
                         if in_finder {
                             let dist = row.abs().max(col.abs());
@@ -472,15 +473,33 @@ where
     (r_center + (1.0 - r_inner) + r_outer + (1.0 - r_quiet)) / 4.0
 }
 
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "refined image corner coordinates stay within i32 bounds"
+)]
+fn round_to_i32(v: f64) -> i32 {
+    v.round() as i32
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "caller ensures non-negative pixel coordinates within image bounds"
+)]
+fn trunc_to_usize(v: f64) -> usize {
+    v.max(0.0) as usize
+}
+
 fn find_black_centroid<S>(img: &PreparedImage<S>, x: f64, y: f64, module_size: f64) -> (f64, f64)
 where
     S: ImageBuffer,
 {
     let r = module_size * 0.6;
-    let sx_min = (x - r).floor() as usize;
-    let sx_max = (x + r).ceil() as usize;
-    let sy_min = (y - r).floor() as usize;
-    let sy_max = (y + r).ceil() as usize;
+    let sx_min = trunc_to_usize((x - r).floor());
+    let sx_max = trunc_to_usize((x + r).ceil());
+    let sy_min = trunc_to_usize((y - r).floor());
+    let sy_max = trunc_to_usize((y + r).ceil());
 
     let mut tx = 0.0;
     let mut ty = 0.0;
@@ -506,8 +525,8 @@ where
     if x < 0.0 || y < 0.0 {
         return false;
     }
-    let ix = x as usize;
-    let iy = y as usize;
+    let ix = trunc_to_usize(x);
+    let iy = trunc_to_usize(y);
     if ix >= img.width() || iy >= img.height() {
         return false;
     }
@@ -679,8 +698,8 @@ where
         if px < 0.0 || py < 0.0 {
             return false;
         }
-        let x = px as usize;
-        let y = py as usize;
+        let x = trunc_to_usize(px);
+        let y = trunc_to_usize(py);
         if x >= self.img.width() || y >= self.img.height() {
             return false;
         }
@@ -706,35 +725,38 @@ where
     /// Enhanced module sampling: sample a small disk/cross and use majority vote
     fn sample_module_enhanced(&self, center_x: f64, center_y: f64) -> bool {
         let radius = (self.grid.module_size * SAMPLE_DISK_RADIUS).max(0.5);
-        let mut samples = Vec::new();
+        let mut total_count = 0usize;
+        let mut black_count = 0usize;
 
         // Sample center
-        let cx = center_x as usize;
-        let cy = center_y as usize;
+        let cx = trunc_to_usize(center_x);
+        let cy = trunc_to_usize(center_y);
         if cx < self.img.width() && cy < self.img.height() {
-            samples.push(self.img.get_pixel_byte(cx, cy));
+            total_count += 1;
+            if self.img.get_pixel_byte(cx, cy) != 0 {
+                black_count += 1;
+            }
         }
 
         // Sample cross pattern around center
         let offsets = [(radius, 0.0), (-radius, 0.0), (0.0, radius), (0.0, -radius)];
 
         for (dx, dy) in offsets {
-            let sx = (center_x + dx) as usize;
-            let sy = (center_y + dy) as usize;
+            let sx = trunc_to_usize(center_x + dx);
+            let sy = trunc_to_usize(center_y + dy);
             if sx < self.img.width() && sy < self.img.height() {
-                samples.push(self.img.get_pixel_byte(sx, sy));
+                total_count += 1;
+                if self.img.get_pixel_byte(sx, sy) != 0 {
+                    black_count += 1;
+                }
             }
         }
 
-        if samples.is_empty() {
+        if total_count == 0 {
             return false;
         }
 
-        // Use majority vote (count how many pixels are black)
-        // In prepared image: 0 = white, non-0 = black
-        let black_count = samples.iter().filter(|&&v| v != 0).count();
-
         // Return true if majority are black
-        black_count > samples.len() / 2
+        black_count > total_count / 2
     }
 }

@@ -208,17 +208,21 @@ pub trait BitGrid {
 
     #[cfg(feature = "img")]
     fn write_grid_to(&self, p: &str) {
-        let mut dyn_img = image::GrayImage::new(self.size() as u32, self.size() as u32);
-        for y in 0..self.size() {
-            for x in 0..self.size() {
+        let size = self.size();
+        let Ok(dim) = u32::try_from(size) else {
+            return;
+        };
+        let mut dyn_img = image::GrayImage::new(dim, dim);
+        for (y_u32, y) in (0u32..).zip(0..size) {
+            for (x_u32, x) in (0u32..).zip(0..size) {
                 let color = match self.bit(y, x) {
                     true => 0,
                     false => 255,
                 };
-                dyn_img.get_pixel_mut(x as u32, y as u32).0[0] = color;
+                dyn_img.get_pixel_mut(x_u32, y_u32).0[0] = color;
             }
         }
-        dyn_img.save(p).unwrap();
+        let _ = dyn_img.save(p);
     }
 }
 
@@ -244,7 +248,7 @@ impl UnifiedMetaData {
     /// Get the error correction level (0-3 for QR, 0-1 for rMQR)
     pub fn ecc_level(&self) -> u8 {
         match self {
-            UnifiedMetaData::QR(m) => m.ecc_level as u8,
+            UnifiedMetaData::QR(m) => u8::try_from(m.ecc_level).unwrap_or(0),
             UnifiedMetaData::RMQR(m) => m.ecc_level,
         }
     }
@@ -417,8 +421,10 @@ impl SimpleGrid {
         let mut c = 0;
         for y in 0..size {
             for x in 0..size {
-                if fill_func(x, y) {
-                    cell_bitmap[c >> 3] |= 1 << (c & 7) as u8;
+                if fill_func(x, y)
+                    && let Some(byte) = cell_bitmap.get_mut(c >> 3)
+                {
+                    *byte |= 1u8 << (c & 7);
                 }
                 c += 1;
             }
@@ -435,7 +441,7 @@ impl BitGrid for SimpleGrid {
 
     fn bit(&self, y: usize, x: usize) -> bool {
         let c = y * self.size + x;
-        self.cell_bitmap[c >> 3] & (1 << (c & 7) as u8) != 0
+        self.cell_bitmap.get(c >> 3).is_some_and(|&byte| byte & (1u8 << (c & 7)) != 0)
     }
 }
 
@@ -494,7 +500,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_rqrr() {
+    fn test_rqrr() -> Result<(), DeQRError> {
         let grid = [
             [1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1],
             [1, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1],
@@ -519,26 +525,19 @@ mod tests {
             [1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1],
         ];
 
-        let img = crate::SimpleGrid::from_func(21, |x, y| grid[y][x] == 1);
-
-        let mut buf = vec![0; img.size() * img.size() / 8 + 1];
-        for y in 0..img.size() {
-            for x in 0..img.size() {
-                let i = y * img.size() + x;
-                if img.bit(y, x) {
-                    buf[i >> 3] |= 1 << ((i & 7) as u8);
-                }
-            }
-        }
+        let img = crate::SimpleGrid::from_func(21, |x, y| {
+            grid.get(y).and_then(|row| row.get(x)).copied() == Some(1)
+        });
 
         let mut vec = Vec::new();
-        crate::decode::decode(&img, &mut vec).unwrap();
+        crate::decode::decode(&img, &mut vec)?;
 
-        assert_eq!(b"rqrr".as_ref(), &vec[..])
+        assert_eq!(b"rqrr".as_ref(), &vec[..]);
+        Ok(())
     }
 
     #[test]
-    fn test_github() {
+    fn test_github() -> Result<(), DeQRError> {
         let grid = [
             [1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1],
             [1, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1],
@@ -571,26 +570,19 @@ mod tests {
             [1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 0, 0, 1, 1],
         ];
 
-        let img = crate::SimpleGrid::from_func(29, |x, y| grid[y][x] == 1);
-
-        let mut buf = vec![0; img.size() * img.size() / 8 + 1];
-        for y in 0..img.size() {
-            for x in 0..img.size() {
-                let i = y * img.size() + x;
-                if img.bit(y, x) {
-                    buf[i >> 3] |= 1 << ((i & 7) as u8);
-                }
-            }
-        }
+        let img = crate::SimpleGrid::from_func(29, |x, y| {
+            grid.get(y).and_then(|row| row.get(x)).copied() == Some(1)
+        });
 
         let mut vec = Vec::new();
-        crate::decode::decode(&img, &mut vec).unwrap();
+        crate::decode::decode(&img, &mut vec)?;
 
-        assert_eq!(b"https://github.com/WanzenBug/rqrr".as_ref(), &vec[..])
+        assert_eq!(b"https://github.com/WanzenBug/rqrr".as_ref(), &vec[..]);
+        Ok(())
     }
 
     #[test]
-    fn test_number() {
+    fn test_number() -> Result<(), DeQRError> {
         let grid = [
             [1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1],
             [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1],
@@ -623,21 +615,14 @@ mod tests {
             [1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0],
         ];
 
-        let img = crate::SimpleGrid::from_func(29, |x, y| grid[y][x] == 1);
-
-        let mut buf = vec![0; img.size() * img.size() / 8 + 1];
-        for y in 0..img.size() {
-            for x in 0..img.size() {
-                let i = y * img.size() + x;
-                if img.bit(y, x) {
-                    buf[i >> 3] |= 1 << ((i & 7) as u8);
-                }
-            }
-        }
+        let img = crate::SimpleGrid::from_func(29, |x, y| {
+            grid.get(y).and_then(|row| row.get(x)).copied() == Some(1)
+        });
 
         let mut vec = Vec::new();
-        crate::decode::decode(&img, &mut vec).unwrap();
+        crate::decode::decode(&img, &mut vec)?;
 
-        assert_eq!(b"1234567891011121314151617181920".as_ref(), &vec[..])
+        assert_eq!(b"1234567891011121314151617181920".as_ref(), &vec[..]);
+        Ok(())
     }
 }
