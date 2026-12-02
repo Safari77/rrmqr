@@ -240,8 +240,9 @@ where
             PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP) }
         };
 
-        // Save debug bitmap (Fix: No try_into() needed)
-        prepared.save_debug_bitmap("bitmap.png");
+        if crate::debug::is_debug_enabled() {
+            prepared.save_debug_bitmap("bitmap.png");
+        }
 
         prepared
     }

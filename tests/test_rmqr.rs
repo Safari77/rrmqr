@@ -836,3 +836,107 @@ fn test_rmqr_perspective_warped_codes() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+/// Rotate a grayscale image clockwise by `degrees` onto a padded canvas large enough
+/// to hold the entire rotated bounding box without cropping.
+fn rotate_gray_padded(src: &GrayImage, degrees: f64, bg: u8) -> GrayImage {
+    let sw = src.width();
+    let sh = src.height();
+    let sw_f = f64::from(sw);
+    let sh_f = f64::from(sh);
+
+    let rad = degrees.to_radians();
+    let cos = rad.cos();
+    let sin = rad.sin();
+    let pad = 24.0;
+    let rot_w = sw_f * cos.abs() + sh_f * sin.abs();
+    let rot_h = sw_f * sin.abs() + sh_f * cos.abs();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "padded rotated test image dimensions are bounded positive integers"
+    )]
+    let dst_w = (rot_w + 2.0 * pad).ceil().max(1.0) as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "padded rotated test image dimensions are bounded positive integers"
+    )]
+    let dst_h = (rot_h + 2.0 * pad).ceil().max(1.0) as u32;
+
+    let mut dst = GrayImage::from_pixel(dst_w, dst_h, Luma([bg]));
+    if sw == 0 || sh == 0 {
+        return dst;
+    }
+
+    let src_cx = (sw_f - 1.0) * 0.5;
+    let src_cy = (sh_f - 1.0) * 0.5;
+    let dst_cx = (f64::from(dst_w) - 1.0) * 0.5;
+    let dst_cy = (f64::from(dst_h) - 1.0) * 0.5;
+    let max_sx = sw_f - 1.0;
+    let max_sy = sh_f - 1.0;
+
+    for y in 0..dst_h {
+        let dy = f64::from(y) - dst_cy;
+        for x in 0..dst_w {
+            let dx = f64::from(x) - dst_cx;
+            let sx = dx * cos + dy * sin + src_cx;
+            let sy = -dx * sin + dy * cos + src_cy;
+            if sx < 0.0 || sy < 0.0 || sx > max_sx || sy > max_sy {
+                continue;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "sx and sy are bounds-checked within source image dimensions"
+            )]
+            let x0 = sx.floor() as u32;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "sx and sy are bounds-checked within source image dimensions"
+            )]
+            let y0 = sy.floor() as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let y1 = (y0 + 1).min(sh - 1);
+            let fx = sx - f64::from(x0);
+            let fy = sy - f64::from(y0);
+            let v = f64::from(src.get_pixel(x0, y0).0[0]) * (1.0 - fx) * (1.0 - fy)
+                + f64::from(src.get_pixel(x1, y0).0[0]) * fx * (1.0 - fy)
+                + f64::from(src.get_pixel(x0, y1).0[0]) * (1.0 - fx) * fy
+                + f64::from(src.get_pixel(x1, y1).0[0]) * fx * fy;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "interpolated luma is clamped to [0, 255]"
+            )]
+            let byte = v.round().clamp(0.0, 255.0) as u8;
+            dst.put_pixel(x, y, Luma([byte]));
+        }
+    }
+
+    dst
+}
+
+#[test]
+fn test_rmqr_r7x43_rot5ccw_full_360_rotations() -> Result<(), Box<dyn Error>> {
+    rrmqr::debug::disable_debug();
+    let img = image::load_from_memory(include_bytes!("data/rmqr-R7x43-rot5ccw.png"))?.to_luma8();
+
+    // Downscale by 2x so the 72-angle sweep runs quickly while preserving crisp geometry
+    let scaled = imageops::resize(
+        &img,
+        (img.width() / 2).max(1),
+        (img.height() / 2).max(1),
+        imageops::FilterType::Triangle,
+    );
+
+    for step in 0..72u32 {
+        let deg = f64::from(step * 5);
+        let rotated = rotate_gray_padded(&scaled, deg, 255);
+        let mut prepared = PreparedImage::prepare(rotated);
+        let grids = prepared.detect_rmqr_grids();
+        let decoded = grids.iter().find_map(|g| g.decode().ok()).map(|(_, s)| s);
+        assert_eq!(
+            decoded.as_deref(),
+            Some("ASPOSE"),
+            "R7x43 full-360 rotation decode failed at {deg} degrees"
+        );
+    }
+    Ok(())
+}
