@@ -110,13 +110,34 @@ impl RmqrGridLocation {
             finder_center.y
         );
 
-        // STEP 2: Estimate module size from finder (7x7 modules)
-        let finder_corners = &region.main_finder.corners;
-        let dx = (finder_corners[2].x - finder_corners[0].x) as f64;
-        let dy = (finder_corners[2].y - finder_corners[0].y) as f64;
-        let finder_diagonal = dx.hypot(dy);
-        // Diagonal of 7x7 = 7*sqrt(2) modules
-        let module_size_est = finder_diagonal / (7.0 * std::f64::consts::SQRT_2);
+        // STEP 2: Derive local module axes and module size from the region hull
+        let tl = (f64::from(region.corners[0].x), f64::from(region.corners[0].y));
+        let tr = (f64::from(region.corners[1].x), f64::from(region.corners[1].y));
+        let br = (f64::from(region.corners[2].x), f64::from(region.corners[2].y));
+        let bl = (f64::from(region.corners[3].x), f64::from(region.corners[3].y));
+
+        let width_f = region.width as f64;
+        let height_f = region.height as f64;
+        if width_f <= 0.0 || height_f <= 0.0 {
+            return None;
+        }
+
+        let est_ux = (tr.0 - tl.0) / width_f;
+        let est_uy = (tr.1 - tl.1) / width_f;
+        let est_vx = (bl.0 - tl.0) / height_f;
+        let est_vy = (bl.1 - tl.1) / height_f;
+
+        let u_len = est_ux.hypot(est_uy);
+        let v_len = est_vx.hypot(est_vy);
+        let module_size_est = if u_len > f64::EPSILON && v_len > f64::EPSILON {
+            (u_len + v_len) * 0.5
+        } else {
+            let finder_corners = &region.main_finder.corners;
+            let dx = f64::from(finder_corners[2].x - finder_corners[0].x);
+            let dy = f64::from(finder_corners[2].y - finder_corners[0].y);
+            let finder_diagonal = dx.hypot(dy);
+            finder_diagonal / (7.0 * std::f64::consts::SQRT_2)
+        };
 
         crate::debug_log!("[rMQR Grid] Module size estimate from finder: {:.2}px", module_size_est);
 
@@ -134,18 +155,28 @@ impl RmqrGridLocation {
         );
 
         // STEP 3: Search for actual sub-finder center to refine the geometry.
-        // The detector provides a good hull, but the Sub-Finder position is the
-        // precise "anchor" for the end of the QR code.
-        let sub_est = region.sub_finder.as_ref().map(|s| s.center).unwrap_or(Point { x: 0, y: 0 });
+        // Compute sub-pixel estimate directly from the region hull to avoid
+        // integer rounding bias before refinement.
+        let sub_est_x = tl.0 + (width_f - 2.5) * est_ux + (height_f - 2.5) * est_vx;
+        let sub_est_y = tl.1 + (width_f - 2.5) * est_uy + (height_f - 2.5) * est_vy;
 
         crate::debug_log!(
-            "[rMQR Grid] Estimated sub-finder position: ({}, {})",
-            sub_est.x,
-            sub_est.y
+            "[rMQR Grid] Estimated sub-finder position: ({:.1}, {:.1})",
+            sub_est_x,
+            sub_est_y
         );
 
-        let actual_sub_center =
-            search_for_sub_finder_center(img, sub_est.x as f64, sub_est.y as f64, module_size_est);
+        let actual_sub_center = search_for_sub_finder_center(
+            img,
+            sub_est_x,
+            sub_est_y,
+            est_ux,
+            est_uy,
+            est_vx,
+            est_vy,
+            module_size_est,
+            region.width,
+        );
 
         crate::debug_log!(
             "[rMQR Grid] Actual sub-finder center found: ({:.1}, {:.1})",
@@ -154,23 +185,18 @@ impl RmqrGridLocation {
         );
 
         // Calculate the vector offset between estimated and actual sub-finder
-        let shift_x = actual_sub_center.0 - sub_est.x as f64;
-        let shift_y = actual_sub_center.1 - sub_est.y as f64;
+        let shift_x = actual_sub_center.0 - sub_est_x;
+        let shift_y = actual_sub_center.1 - sub_est_y;
 
         crate::debug_log!("[rMQR Grid] Sub-finder shift: ({:.1}, {:.1})", shift_x, shift_y);
 
         // Apply this shift to the Right-Side corners (TR and BR).
         // This preserves the detector's perspective "shape" (trapezoid height difference)
         // while correcting the length/width to match the actual pattern.
-        let mut refined_corners = region.corners;
-
-        // TR is corner 1
-        refined_corners[1].x = round_to_i32(refined_corners[1].x as f64 + shift_x);
-        refined_corners[1].y = round_to_i32(refined_corners[1].y as f64 + shift_y);
-
-        // BR is corner 2
-        refined_corners[2].x = round_to_i32(refined_corners[2].x as f64 + shift_x);
-        refined_corners[2].y = round_to_i32(refined_corners[2].y as f64 + shift_y);
+        let refined_corners_f64 =
+            [tl, (tr.0 + shift_x, tr.1 + shift_y), (br.0 + shift_x, br.1 + shift_y), bl];
+        let refined_corners =
+            refined_corners_f64.map(|(x, y)| Point { x: round_to_i32(x), y: round_to_i32(y) });
 
         if shift_x.abs() > 2.0 || shift_y.abs() > 2.0 {
             crate::debug_log!(
@@ -191,12 +217,8 @@ impl RmqrGridLocation {
             );
         }
 
-        // STEP 4: Create Perspective from REFINED corners.
-        let perspective = match Perspective::create(
-            &refined_corners,
-            region.width as f64,
-            region.height as f64,
-        ) {
+        // STEP 4: Create Perspective from REFINED sub-pixel corners.
+        let perspective = match Perspective::create_f64(&refined_corners_f64, width_f, height_f) {
             Some(p) => p,
             None => {
                 crate::debug_log!("[rMQR Grid] Failed to create perspective from refined corners");
@@ -268,22 +290,33 @@ impl RmqrGridLocation {
 // PATTERN-FOLLOWING HELPER FUNCTIONS
 // ============================================================================
 
-/// Search for the actual sub-finder center using Optimized Sparse Sampling.
+/// Search for the actual sub-finder center using orientation-aware sparse sampling.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries estimated center, local basis vectors, module size, and width"
+)]
 fn search_for_sub_finder_center<S>(
     img: &PreparedImage<S>,
     est_x: f64,
     est_y: f64,
+    ux: f64,
+    uy: f64,
+    vx: f64,
+    vy: f64,
     module_size: f64,
+    symbol_width: usize,
 ) -> (f64, f64)
 where
     S: ImageBuffer,
 {
     // Stepping by 1/4 module size guarantees we land within the "sweet spot" (center 50%)
     // of the modules at least once.
-    let search_step = (module_size / 4.0).max(1.0);
+    let search_step = (module_size / 4.0).max(0.5);
 
-    // Search Area - increased for perspective-distorted images
-    let search_range = module_size * SUB_FINDER_SEARCH_RANGE_MODULES;
+    // Widen search range proportionally for very wide symbols so small angle or
+    // perspective drift across 139 modules stays within the window.
+    let range_modules = (symbol_width as f64 * 0.08).max(SUB_FINDER_SEARCH_RANGE_MODULES);
+    let search_range = module_size * range_modules;
     let start_x = (est_x - search_range).max(0.0);
     let start_y = (est_y - search_range).max(0.0);
     let end_x = (est_x + search_range).min(img.width() as f64 - 1.0);
@@ -310,7 +343,7 @@ where
         while x <= end_x {
             // Fast-Fail Check
             if is_pixel_black(img, x, y) {
-                let score = score_sub_finder_fast(img, x, y, module_size);
+                let score = score_sub_finder_fast(img, x, y, ux, uy, vx, vy, module_size);
 
                 if score > 0.5 {
                     candidates_found += 1;
@@ -358,8 +391,23 @@ where
     (est_x, est_y)
 }
 
-/// Focuses on the "Center 50%" of each module to ignore boundary aliasing.
-fn score_sub_finder_fast<S>(img: &PreparedImage<S>, cx: f64, cy: f64, ms: f64) -> f64
+/// Scores a candidate 5x5 sub-finder center along the symbol's oriented `(u, v)` axes.
+/// Focuses on the inner 50% of each module (or exact center for small modules) to avoid
+/// boundary aliasing across arbitrary rotations.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal scorer takes candidate center, oriented basis vectors, and module size"
+)]
+fn score_sub_finder_fast<S>(
+    img: &PreparedImage<S>,
+    cx: f64,
+    cy: f64,
+    ux: f64,
+    uy: f64,
+    vx: f64,
+    vy: f64,
+    ms: f64,
+) -> f64
 where
     S: ImageBuffer,
 {
@@ -372,14 +420,45 @@ where
     let mut quiet_black = 0;
     let mut quiet_total = 0;
 
-    // Look at the inner 50% of the module to avoid edge noise.
-    // We step by ms/3, giving us a 3x3 grid (9 points) per module.
     let sample_margin = ms * 0.25;
-    let scan_step = (ms / 3.0).max(2.0);
+    let scan_step = (ms / 3.0).max(1.0);
+    let img_w = img.width() as f64;
+    let img_h = img.height() as f64;
 
-    // Iterate over relevant modules (7x7 grid: Pattern + Quiet Zones)
+    let mut record = |in_finder: bool, row: i32, col: i32, px: f64, py: f64| {
+        if px >= 0.0 && py >= 0.0 && px < img_w && py < img_h {
+            let is_black = img.get_pixel_byte(trunc_to_usize(px), trunc_to_usize(py)) != 0;
+
+            if in_finder {
+                let dist = row.abs().max(col.abs());
+                if dist == 0 {
+                    center_total += 1;
+                    if is_black {
+                        center_black += 1;
+                    }
+                } else if dist == 1 {
+                    inner_total += 1;
+                    if is_black {
+                        inner_black += 1;
+                    }
+                } else {
+                    outer_total += 1;
+                    if is_black {
+                        outer_black += 1;
+                    }
+                }
+            } else {
+                quiet_total += 1;
+                if is_black {
+                    quiet_black += 1;
+                }
+            }
+        }
+    };
+
+    // Iterate over relevant modules (7x7 grid: 5x5 Sub-finder + outer Quiet Zones)
     // Sub-finder is 5x5: BBBBB, BWWWB, BWBWB, BWWWB, BBBBB
-    // Quiet zone extends beyond
+    // In symbol space, the quiet zone lies beyond col=2 (cols 3..=4) and row=2 (rows 3..=4).
     for row in -2i32..=4i32 {
         for col in -2i32..=4i32 {
             // Filter: Only check relevant L-shape areas
@@ -391,56 +470,29 @@ where
                 continue;
             }
 
-            // Module Center
-            let mod_cx = cx + (col as f64 * ms);
-            let mod_cy = cy + (row as f64 * ms);
+            // Oriented module center in image space
+            let mod_cx = cx + f64::from(col) * ux + f64::from(row) * vx;
+            let mod_cy = cy + f64::from(col) * uy + f64::from(row) * vy;
 
-            // Sampling Box (Inner 50%)
-            let start_px = (mod_cx - ms * 0.5 + sample_margin).floor();
-            let end_px = (mod_cx + ms * 0.5 - sample_margin).ceil();
-            let start_py = (mod_cy - ms * 0.5 + sample_margin).floor();
-            let end_py = (mod_cy + ms * 0.5 - sample_margin).ceil();
+            if ms < 4.0 {
+                // For small modules, sample the module center directly to stay inside the cell
+                record(in_finder, row, col, mod_cx, mod_cy);
+            } else {
+                // Sampling box (inner 50% of module)
+                let start_px = (mod_cx - ms * 0.5 + sample_margin).floor();
+                let end_px = (mod_cx + ms * 0.5 - sample_margin).ceil();
+                let start_py = (mod_cy - ms * 0.5 + sample_margin).floor();
+                let end_py = (mod_cy + ms * 0.5 - sample_margin).ceil();
 
-            // Sparse Scan Loop
-            let mut py = start_py;
-            while py < end_py {
-                let mut px = start_px;
-                while px < end_px {
-                    // Safe Check
-                    if px >= 0.0 && py >= 0.0 && px < img.width() as f64 && py < img.height() as f64
-                    {
-                        let is_black =
-                            img.get_pixel_byte(trunc_to_usize(px), trunc_to_usize(py)) != 0;
-
-                        if in_finder {
-                            let dist = row.abs().max(col.abs());
-                            if dist == 0 {
-                                center_total += 1;
-                                if is_black {
-                                    center_black += 1;
-                                }
-                            } else if dist == 1 {
-                                inner_total += 1;
-                                if is_black {
-                                    inner_black += 1;
-                                }
-                            } else {
-                                // dist == 2
-                                outer_total += 1;
-                                if is_black {
-                                    outer_black += 1;
-                                }
-                            }
-                        } else {
-                            quiet_total += 1;
-                            if is_black {
-                                quiet_black += 1;
-                            }
-                        }
+                let mut py = start_py;
+                while py < end_py {
+                    let mut px = start_px;
+                    while px < end_px {
+                        record(in_finder, row, col, px, py);
+                        px += scan_step;
                     }
-                    px += scan_step;
+                    py += scan_step;
                 }
-                py += scan_step;
             }
         }
     }
@@ -495,7 +547,7 @@ fn find_black_centroid<S>(img: &PreparedImage<S>, x: f64, y: f64, module_size: f
 where
     S: ImageBuffer,
 {
-    let r = module_size * 0.6;
+    let r = module_size * 0.5;
     let sx_min = trunc_to_usize((x - r).floor());
     let sx_max = trunc_to_usize((x + r).ceil());
     let sy_min = trunc_to_usize((y - r).floor());
@@ -571,10 +623,10 @@ fn create_band_from_perspective(
     // This is accurate for affine transforms, but perspective can have error.
     // For better accuracy, we compute unit vectors from module centers directly.
 
-    // Get reference points using MODULE CENTERS for better accuracy
-    let p_center_start = perspective.map(col_start as f64 + 0.5, 0.5);
-    let p_center_end = perspective.map(col_end as f64 - 0.5, 0.5);
-    let p_center_bottom = perspective.map(col_start as f64 + 0.5, height as f64 - 0.5);
+    // Get reference points using sub-pixel MODULE CENTERS for better accuracy
+    let p_center_start = perspective.map_f64(col_start as f64 + 0.5, 0.5);
+    let p_center_end = perspective.map_f64(col_end as f64 - 0.5, 0.5);
+    let p_center_bottom = perspective.map_f64(col_start as f64 + 0.5, height as f64 - 0.5);
 
     let cols = (col_end - col_start) as f64;
     let rows = height as f64;
@@ -582,21 +634,21 @@ fn create_band_from_perspective(
     // Unit vector in column direction (from center of first module to center of last module)
     // We have (cols - 1) intervals between first and last module centers
     let col_intervals = (cols - 1.0).max(1.0);
-    let ux = (p_center_end.x as f64 - p_center_start.x as f64) / col_intervals;
-    let uy = (p_center_end.y as f64 - p_center_start.y as f64) / col_intervals;
+    let ux = (p_center_end.0 - p_center_start.0) / col_intervals;
+    let uy = (p_center_end.1 - p_center_start.1) / col_intervals;
 
     // Unit vector in row direction (from center of first row to center of last row)
     let row_intervals = (rows - 1.0).max(1.0);
-    let vx = (p_center_bottom.x as f64 - p_center_start.x as f64) / row_intervals;
-    let vy = (p_center_bottom.y as f64 - p_center_start.y as f64) / row_intervals;
+    let vx = (p_center_bottom.0 - p_center_start.0) / row_intervals;
+    let vy = (p_center_bottom.1 - p_center_start.1) / row_intervals;
 
     // Origin: when we call map(col_start + 0.5, 0.5), we want to get p_center_start
     // map(col + 0.5, row + 0.5) = origin + (col + 0.5 - col_start) * u + (row + 0.5) * v
     // For col = col_start, row = 0:
     // p_center_start = origin + 0.5 * u + 0.5 * v
     // origin = p_center_start - 0.5 * u - 0.5 * v
-    let origin_x = p_center_start.x as f64 - 0.5 * ux - 0.5 * vx;
-    let origin_y = p_center_start.y as f64 - 0.5 * uy - 0.5 * vy;
+    let origin_x = p_center_start.0 - 0.5 * ux - 0.5 * vx;
+    let origin_y = p_center_start.1 - 0.5 * uy - 0.5 * vy;
 
     BandTransform { col_start, col_end, origin_x, origin_y, ux, uy, vx, vy }
 }
@@ -674,8 +726,7 @@ where
             b.map(col as f64 + 0.5, row as f64 + 0.5)
         } else {
             // Fallback to global perspective
-            let p = self.grid.perspective.map(col as f64 + 0.5, row as f64 + 0.5);
-            (p.x as f64, p.y as f64)
+            self.grid.perspective.map_f64(col as f64 + 0.5, row as f64 + 0.5)
         }
     }
 }

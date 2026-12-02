@@ -66,21 +66,16 @@ where
     );
 
     for cap in capstones {
-        // Recalculate perspective to ensure it maps 0..7, 0..7 to the corners.
-        let c = Perspective::create(&cap.corners, 7.0, 7.0).unwrap_or_else(|| cap.c.clone());
+        let outer = finder_outer_corners(&cap.corners);
+        // Recalculate perspective to ensure it maps 0..7, 0..7 to the continuous outer corners.
+        let c = Perspective::create_f64(&outer, 7.0, 7.0).unwrap_or_else(|| cap.c.clone());
 
         // Recalculate center based on this 7x7 mapping
         let p_center = c.map(3.5, 3.5);
         let center = Point { x: p_center.x, y: p_center.y };
 
-        let dx_w = (cap.corners[1].x - cap.corners[0].x) as f64;
-        let dy_w = (cap.corners[1].y - cap.corners[0].y) as f64;
-        let width_px = dx_w.hypot(dy_w);
-
-        let dx_h = (cap.corners[3].x - cap.corners[0].x) as f64;
-        let dy_h = (cap.corners[3].y - cap.corners[0].y) as f64;
-        let height_px = dx_h.hypot(dy_h);
-
+        let width_px = (outer[1].0 - outer[0].0).hypot(outer[1].1 - outer[0].1);
+        let height_px = (outer[3].0 - outer[0].0).hypot(outer[3].1 - outer[0].1);
         let mod_size = ((width_px + height_px) / 2.0) / 7.0;
 
         let main_finder = RmqrFinderPattern {
@@ -167,36 +162,23 @@ where
                 rotated_corners[3].y
             );
 
-            let c_rot = match Perspective::create(&rotated_corners, 7.0, 7.0) {
-                Some(p) => p,
-                None => {
-                    crate::debug_log!(
-                        "[rMQR Detect] Failed to create perspective for rotation {}",
-                        rotation_idx
-                    );
-                    continue;
-                }
-            };
-
-            // 3. Compute grid corners by projecting from the rotated finder
-            // The finder occupies (0,0) to (7,7) in module space
-            // The full grid extends from (0,0) to (width, height)
-            //
-            // IMPORTANT: We use the finder's perspective to extrapolate the full grid.
-            // The unit vectors from the finder tell us how modules are spaced.
-
-            // Calculate unit vectors from the rotated finder
-            let p_00 = c_rot.map(0.0, 0.0);
-            let p_70 = c_rot.map(7.0, 0.0);
-            let p_07 = c_rot.map(0.0, 7.0);
+            let outer = finder_outer_corners(&rotated_corners);
 
             // Unit vector in X direction (per module)
-            let ux = (p_70.x - p_00.x) as f64 / 7.0;
-            let uy = (p_70.y - p_00.y) as f64 / 7.0;
+            let ux = (outer[1].0 - outer[0].0) / 7.0;
+            let uy = (outer[1].1 - outer[0].1) / 7.0;
 
             // Unit vector in Y direction (per module)
-            let vx = (p_07.x - p_00.x) as f64 / 7.0;
-            let vy = (p_07.y - p_00.y) as f64 / 7.0;
+            let vx = (outer[3].0 - outer[0].0) / 7.0;
+            let vy = (outer[3].1 - outer[0].1) / 7.0;
+
+            if ux.hypot(uy) < f64::EPSILON || vx.hypot(vy) < f64::EPSILON {
+                crate::debug_log!(
+                    "[rMQR Detect] Degenerate finder vectors for rotation {}",
+                    rotation_idx
+                );
+                continue;
+            }
 
             crate::debug_log!(
                 "[rMQR Detect] Unit vectors: u=({:.3}, {:.3}), v=({:.3}, {:.3})",
@@ -207,8 +189,7 @@ where
             );
 
             // Extrapolate to full grid corners using unit vectors
-            let origin_x = p_00.x as f64;
-            let origin_y = p_00.y as f64;
+            let (origin_x, origin_y) = outer[0];
 
             let p_tl = Point { x: round_to_i32(origin_x), y: round_to_i32(origin_y) };
             let p_tr = Point {
@@ -290,23 +271,18 @@ where
 
     for rotation in 0..4 {
         let rot_corners = get_rotated_corners(&finder.corners, rotation);
+        let outer = finder_outer_corners(&rot_corners);
 
         // Create perspective for the rotated 7x7 finder
-        let c_rot_opt = Perspective::create(&rot_corners, 7.0, 7.0);
-
-        // Calculate unit vectors for extrapolating beyond the finder
-        let p_tl = rot_corners[0];
-        let p_tr = rot_corners[1];
-        let p_bl = rot_corners[3];
+        let c_rot_opt = Perspective::create_f64(&outer, 7.0, 7.0);
 
         // Unit vectors per module (finder is 7x7)
-        let ux = (p_tr.x - p_tl.x) as f64 / 7.0;
-        let uy = (p_tr.y - p_tl.y) as f64 / 7.0;
-        let vx = (p_bl.x - p_tl.x) as f64 / 7.0;
-        let vy = (p_bl.y - p_tl.y) as f64 / 7.0;
+        let ux = (outer[1].0 - outer[0].0) / 7.0;
+        let uy = (outer[1].1 - outer[0].1) / 7.0;
+        let vx = (outer[3].0 - outer[0].0) / 7.0;
+        let vy = (outer[3].1 - outer[0].1) / 7.0;
 
-        let origin_x = p_tl.x as f64;
-        let origin_y = p_tl.y as f64;
+        let (origin_x, origin_y) = outer[0];
 
         let mut read_bits = 0u32;
         let mut debug_bits = String::new();
@@ -349,8 +325,7 @@ where
             let (px, py) = if col <= 7 && row <= 7 {
                 // Inside finder - can use perspective if available
                 if let Some(ref c) = c_rot_opt {
-                    let p = c.map(tx, ty);
-                    (p.x as f64, p.y as f64)
+                    c.map_f64(tx, ty)
                 } else {
                     (origin_x + tx * ux + ty * vx, origin_y + tx * uy + ty * vy)
                 }
@@ -404,6 +379,34 @@ where
     }
 
     candidates
+}
+
+/// Convert inclusive pixel-index corners `[TL, TR, BR, BL]` of the 7x7 finder
+/// into continuous outer-boundary coordinates in pixel space.
+///
+/// Capstone corners are reported as inclusive integer pixel indices of the extreme
+/// dark pixels. Each pixel `(ix, iy)` spans `[ix, ix + 1) x [iy, iy + 1)` with
+/// center `(ix + 0.5, iy + 0.5)`, which is inset by 0.5px from the outer edge of
+/// the finder along both local axes. Expanding outward by 0.5px recovers the exact
+/// 7-module span and prevents systematic module-size underestimation on wide codes.
+fn finder_outer_corners(corners: &[Point; 4]) -> [(f64, f64); 4] {
+    let c = corners.map(|p| (f64::from(p.x) + 0.5, f64::from(p.y) + 0.5));
+    let ux = c[1].0 - c[0].0;
+    let uy = c[1].1 - c[0].1;
+    let u_len = ux.hypot(uy);
+    let (uhx, uhy) = if u_len > f64::EPSILON { (ux / u_len, uy / u_len) } else { (0.0, 0.0) };
+
+    let vx = c[3].0 - c[0].0;
+    let vy = c[3].1 - c[0].1;
+    let v_len = vx.hypot(vy);
+    let (vhx, vhy) = if v_len > f64::EPSILON { (vx / v_len, vy / v_len) } else { (0.0, 0.0) };
+
+    [
+        (c[0].0 - 0.5 * uhx - 0.5 * vhx, c[0].1 - 0.5 * uhy - 0.5 * vhy),
+        (c[1].0 + 0.5 * uhx - 0.5 * vhx, c[1].1 + 0.5 * uhy - 0.5 * vhy),
+        (c[2].0 + 0.5 * uhx + 0.5 * vhx, c[2].1 + 0.5 * uhy + 0.5 * vhy),
+        (c[3].0 - 0.5 * uhx + 0.5 * vhx, c[3].1 - 0.5 * uhy + 0.5 * vhy),
+    ]
 }
 
 /// Rotate the corner array to match different orientations

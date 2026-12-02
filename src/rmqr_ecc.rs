@@ -227,11 +227,8 @@ fn decode_with_ns(
         RmqrCorrectedStream { data: [0; RMQR_MAX_PAYLOAD_SIZE], ptr: 0, bit_len: total_data * 8 };
 
     // Iterate over blocks to reconstruct stream (Consumes blocks)
-    let mut out_iter = out.data.iter_mut();
-    for (data, _) in blocks {
-        for (dst, &byte) in out_iter.by_ref().zip(data.iter()) {
-            *dst = byte;
-        }
+    for (dst, byte) in out.data.iter_mut().zip(blocks.into_iter().flat_map(|(data, _)| data)) {
+        *dst = byte;
     }
 
     Ok((out, total_errors))
