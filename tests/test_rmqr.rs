@@ -567,3 +567,272 @@ fn test_rmqr_multiblock_ecc_correction() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+/// Warp a rendered source image into a destination canvas using an independent
+/// inverse homography mapping source corners `[TL, TR, BR, BL]` onto `dst_quad`.
+fn warp_projective(
+    src: &GrayImage,
+    dst_w: u32,
+    dst_h: u32,
+    dst_quad: [(f64, f64); 4],
+    bg_luma: u8,
+) -> Option<GrayImage> {
+    let sw = f64::from(src.width());
+    let sh = f64::from(src.height());
+    let [(x0, y0), (x1, y1), (x2, y2), (x3, y3)] = dst_quad;
+
+    // Solve homography from unit square [0,1]^2 to dst_quad:
+    // H = [[a, b, c], [d, e, f], [g, h, 1]]
+    let dx1 = x1 - x2;
+    let dx2 = x3 - x2;
+    let dx3 = x0 - x1 + x2 - x3;
+    let dy1 = y1 - y2;
+    let dy2 = y3 - y2;
+    let dy3 = y0 - y1 + y2 - y3;
+
+    let det = dx1 * dy2 - dx2 * dy1;
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let g = (dx3 * dy2 - dx2 * dy3) / det;
+    let h = (dx1 * dy3 - dx3 * dy1) / det;
+    let a = x1 - x0 + g * x1;
+    let b = x3 - x0 + h * x3;
+    let c = x0;
+    let d = y1 - y0 + g * y1;
+    let e = y3 - y0 + h * y3;
+    let f = y0;
+
+    // Adjugate of H (proportional to H^-1 in projective coordinates)
+    let ia = e - f * h;
+    let ib = c * h - b;
+    let ic = b * f - c * e;
+    let id = f * g - d;
+    let ie = a - c * g;
+    let if_ = c * d - a * f;
+    let ig = d * h - e * g;
+    let ih = b * g - a * h;
+    let ii = a * e - b * d;
+
+    let mut out = GrayImage::from_pixel(dst_w, dst_h, Luma([bg_luma]));
+    for y in 0..dst_h {
+        let py = f64::from(y) + 0.5;
+        for x in 0..dst_w {
+            let px = f64::from(x) + 0.5;
+            let w = ig * px + ih * py + ii;
+            if w.abs() < 1e-12 {
+                continue;
+            }
+            let u = ((ia * px + ib * py + ic) / w) * sw;
+            let v = ((id * px + ie * py + if_) / w) * sh;
+            if u >= 0.0 && v >= 0.0 && u < sw && v < sh {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "u and v are bounds-checked within src u32 dimensions"
+                )]
+                let sx = u as u32;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "u and v are bounds-checked within src u32 dimensions"
+                )]
+                let sy = v as u32;
+                out.put_pixel(x, y, *src.get_pixel(sx, sy));
+            }
+        }
+    }
+
+    Some(out)
+}
+
+#[test]
+fn test_rmqr_binaryzero_perspective_fixture() -> Result<(), Box<dyn Error>> {
+    rrmqr::debug::disable_debug();
+    let img = image::load_from_memory(include_bytes!("data/rmqr-binaryzero-1-byte-persp.png"))?
+        .to_luma8();
+    let mut prepared = PreparedImage::prepare(img);
+    let grids = prepared.detect_rmqr_grids();
+    assert_eq!(grids.len(), 1, "expected 1 detected rMQR grid");
+
+    let first = grids.first().ok_or("missing detected rMQR grid")?;
+    let mut out = Vec::new();
+    let meta = first.decode_to(&mut out)?;
+    assert_eq!(meta.version.height, 11);
+    assert_eq!(meta.version.width, 27);
+    assert_eq!(out, vec![0x00]);
+
+    // Verify all 4 corners stay close to ground truth
+    let expected_corners = [(238, 124), (1050, 161), (968, 494), (174, 544)];
+    for (idx, (got, (ex, ey))) in first.bounds.iter().zip(expected_corners).enumerate() {
+        let err = f64::from(got.x - ex).hypot(f64::from(got.y - ey));
+        assert!(
+            err < 8.0,
+            "corner {idx} error too large: got ({},{}), expected ({ex},{ey}), err={err:.1}px",
+            got.x,
+            got.y
+        );
+    }
+
+    // Verify Bit 0 (grid[5, 25]) sampling point stays near ground truth (972, 330)
+    let (bx, by) = first.grid.get_pixel_coords(5, 25);
+    let bit0_err = (bx - 972.0).hypot(by - 330.0);
+    assert!(
+        bit0_err < 8.0,
+        "Bit 0 position error too large: got ({bx:.1},{by:.1}), expected (972,330), err={bit0_err:.1}px"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_rmqr_sheared_codes() -> Result<(), Box<dyn Error>> {
+    rrmqr::debug::disable_debug();
+    let cases = [
+        (0usize, 8u32, "SH043"),
+        (10, 10, "SH127"),
+        (18, 8, "SHEAR-R13x59-PAYLOAD"),
+        (9, 6, "SHEAR-R9x139-WIDE-PAYLOAD-123456"),
+    ];
+    let shears: [(f64, f64); 6] =
+        [(0.18, 0.0), (-0.18, 0.0), (0.0, 0.14), (0.0, -0.14), (0.15, 0.10), (-0.15, 0.10)];
+
+    for (ver_idx, mod_px, payload) in cases {
+        let info = RMQR_VERSION_DATA.get(ver_idx).ok_or("invalid version index")?;
+        let cw = encode_rmqr_codewords(ver_idx, 0, payload.as_bytes())
+            .ok_or("failed to encode codewords")?;
+        let grid = build_rmqr_grid(ver_idx, 0, &cw).ok_or("failed to build grid")?;
+        let src = render_grid(&grid, mod_px, 3).ok_or("failed to render grid")?;
+        let sw = f64::from(src.width());
+        let sh = f64::from(src.height());
+
+        for (sx, sy) in shears {
+            let pad_x = (sh * sx.abs()).ceil() + 60.0;
+            let pad_y = (sw * sy.abs()).ceil() + 60.0;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "canvas dimensions are bounded positive test image sizes"
+            )]
+            let dst_w = (sw + 2.0 * pad_x).ceil() as u32;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "canvas dimensions are bounded positive test image sizes"
+            )]
+            let dst_h = (sh + 2.0 * pad_y).ceil() as u32;
+
+            let map_pt =
+                |x: f64, y: f64| -> (f64, f64) { (pad_x + x + sx * y, pad_y + sy * x + y) };
+            let quad = [map_pt(0.0, 0.0), map_pt(sw, 0.0), map_pt(sw, sh), map_pt(0.0, sh)];
+
+            let warped =
+                warp_projective(&src, dst_w, dst_h, quad, 255).ok_or("failed to shear image")?;
+            let mut prepared = PreparedImage::prepare(warped);
+            let grids = prepared.detect_rmqr_grids();
+            let decoded = grids.iter().find_map(|g| g.decode().ok()).map(|(_, s)| s);
+            assert_eq!(
+                decoded.as_deref(),
+                Some(payload),
+                "sheared decode failed R{}x{} shear=({sx},{sy})",
+                info.height,
+                info.width
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_rmqr_perspective_warped_codes() -> Result<(), Box<dyn Error>> {
+    rrmqr::debug::disable_debug();
+    let versions = [
+        (10usize, 14u32, "P1127"),
+        (18, 10, "PERSP-R13x59-TEST-DATA"),
+        (13, 8, "PERSP-R11x77-WIDE-TEST-DATA"),
+    ];
+
+    for (ver_idx, mod_px, payload) in versions {
+        let info = RMQR_VERSION_DATA.get(ver_idx).ok_or("invalid version index")?;
+        let cw = encode_rmqr_codewords(ver_idx, 0, payload.as_bytes())
+            .ok_or("failed to encode codewords")?;
+        let grid = build_rmqr_grid(ver_idx, 0, &cw).ok_or("failed to build grid")?;
+        let src = render_grid(&grid, mod_px, 2).ok_or("failed to render grid")?;
+        let sw = f64::from(src.width());
+        let sh = f64::from(src.height());
+
+        let pad = 90.0;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "canvas dimensions are bounded positive test image sizes"
+        )]
+        let dst_w = (sw + 2.0 * pad).ceil() as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "canvas dimensions are bounded positive test image sizes"
+        )]
+        let dst_h = (sh + 2.0 * pad).ceil() as u32;
+
+        type PerspCase<'a> = (&'a str, [(f64, f64); 4], u8);
+
+        // Distinct projective distortions with dark background outside a tight 2-module quiet zone
+        let quads: [PerspCase<'_>; 4] = [
+            // Right-side foreshortening + shear (similar to real camera tilt)
+            (
+                "right-foreshorten-shear-darkbg",
+                [
+                    (pad + 0.05 * sh, pad),
+                    (pad + 0.85 * sw, pad + 0.10 * sh),
+                    (pad + 0.78 * sw, pad + 0.84 * sh),
+                    (pad - 0.05 * sh, pad + sh),
+                ],
+                0,
+            ),
+            // Left-side foreshortening (right side larger than left)
+            (
+                "left-foreshorten",
+                [
+                    (pad + 0.04 * sw, pad + 0.10 * sh),
+                    (pad + sw, pad),
+                    (pad + 0.96 * sw, pad + sh),
+                    (pad, pad + 0.88 * sh),
+                ],
+                255,
+            ),
+            // Vertical keystone (top narrower than bottom)
+            (
+                "vertical-keystone",
+                [
+                    (pad + 0.06 * sw, pad + 0.05 * sh),
+                    (pad + 0.92 * sw, pad),
+                    (pad + sw, pad + sh),
+                    (pad, pad + 0.96 * sh),
+                ],
+                255,
+            ),
+            // Combined perspective + mild tilt
+            (
+                "combined-3d-tilt",
+                [
+                    (pad, pad + 0.08 * sh),
+                    (pad + 0.88 * sw, pad + 0.02 * sh),
+                    (pad + 0.84 * sw, pad + 0.82 * sh),
+                    (pad + 0.04 * sw, pad + sh),
+                ],
+                0,
+            ),
+        ];
+
+        for (label, quad, bg) in quads {
+            let warped = warp_projective(&src, dst_w, dst_h, quad, bg)
+                .ok_or("failed to perspective-warp image")?;
+            let mut prepared = PreparedImage::prepare(warped);
+            let grids = prepared.detect_rmqr_grids();
+            let decoded = grids.iter().find_map(|g| g.decode().ok()).map(|(_, s)| s);
+            assert_eq!(
+                decoded.as_deref(),
+                Some(payload),
+                "perspective decode failed R{}x{} case={label}",
+                info.height,
+                info.width
+            );
+        }
+    }
+    Ok(())
+}

@@ -188,24 +188,33 @@ where
                 vy
             );
 
-            // Extrapolate to full grid corners using unit vectors
+            // Extrapolate to full grid corners using noise-damped projective transform
+            // from the 7x7 finder (falls back smoothly to affine on tiny finders where
+            // pixel quantization dominates projective terms).
+            let width_f = width as f64;
+            let height_f = height as f64;
             let (origin_x, origin_y) = outer[0];
+            let init_persp = damped_finder_perspective(&outer, width, height);
 
-            let p_tl = Point { x: round_to_i32(origin_x), y: round_to_i32(origin_y) };
-            let p_tr = Point {
-                x: round_to_i32(origin_x + (width as f64) * ux),
-                y: round_to_i32(origin_y + (width as f64) * uy),
-            };
-            let p_br = Point {
-                x: round_to_i32(origin_x + (width as f64) * ux + (height as f64) * vx),
-                y: round_to_i32(origin_y + (width as f64) * uy + (height as f64) * vy),
-            };
-            let p_bl = Point {
-                x: round_to_i32(origin_x + (height as f64) * vx),
-                y: round_to_i32(origin_y + (height as f64) * vy),
+            let map_corner = |u: f64, v: f64| -> (f64, f64) {
+                if let Some(ref p) = init_persp {
+                    p.map_f64(u, v)
+                } else {
+                    (origin_x + u * ux + v * vx, origin_y + u * uy + v * vy)
+                }
             };
 
-            let corners = [p_tl, p_tr, p_br, p_bl];
+            let tl_f = map_corner(0.0, 0.0);
+            let tr_f = map_corner(width_f, 0.0);
+            let br_f = map_corner(width_f, height_f);
+            let bl_f = map_corner(0.0, height_f);
+
+            let corners = [
+                Point { x: round_to_i32(tl_f.0), y: round_to_i32(tl_f.1) },
+                Point { x: round_to_i32(tr_f.0), y: round_to_i32(tr_f.1) },
+                Point { x: round_to_i32(br_f.0), y: round_to_i32(br_f.1) },
+                Point { x: round_to_i32(bl_f.0), y: round_to_i32(bl_f.1) },
+            ];
 
             // Validate corners are reasonable (all within image bounds or slightly outside)
             let img_w = i32::try_from(img.width()).unwrap_or(i32::MAX);
@@ -237,16 +246,26 @@ where
                 corners[3].y
             );
 
-            // 4. Predict Sub-Finder Location using the unit vectors
+            // 4. Predict Sub-Finder Location using the same transform
             // Sub-finder is near bottom-right, centered around (width - 2.5, height - 2.5)
-            let sub_x = origin_x + (width as f64 - 2.5) * ux + (height as f64 - 2.5) * vx;
-            let sub_y = origin_y + (width as f64 - 2.5) * uy + (height as f64 - 2.5) * vy;
+            let (sub_x, sub_y) = map_corner(width_f - 2.5, height_f - 2.5);
 
             crate::debug_log!("[rMQR] Sub-finder Estimation: ({:.2}, {:.2})", sub_x, sub_y);
             let virtual_sub = create_virtual_sub_pattern(sub_x, sub_y, main.module_size);
 
+            let rot_persp =
+                Perspective::create_f64(&outer, 7.0, 7.0).unwrap_or_else(|| main.c.clone());
+            let rot_center = rot_persp.map(3.5, 3.5);
+            let rotated_main = RmqrFinderPattern {
+                corners: rotated_corners,
+                center: rot_center,
+                c: rot_persp,
+                is_main_finder: true,
+                module_size: main.module_size,
+            };
+
             let region = RmqrRegion {
-                main_finder: main.clone(),
+                main_finder: rotated_main,
                 sub_finder: Some(virtual_sub),
                 corners,
                 width,
@@ -267,84 +286,69 @@ fn probe_format_info_multidir<S>(
 where
     S: ImageBuffer,
 {
+    const PROBE_SEQUENCE: [(usize, usize); 18] = [
+        (11, 3),
+        (11, 2),
+        (11, 1),
+        (10, 5),
+        (10, 4),
+        (10, 3),
+        (10, 2),
+        (10, 1),
+        (9, 5),
+        (9, 4),
+        (9, 3),
+        (9, 2),
+        (9, 1),
+        (8, 5),
+        (8, 4),
+        (8, 3),
+        (8, 2),
+        (8, 1),
+    ];
+
     let mut candidates = Vec::new();
 
     for rotation in 0..4 {
         let rot_corners = get_rotated_corners(&finder.corners, rotation);
         let outer = finder_outer_corners(&rot_corners);
 
-        // Create perspective for the rotated 7x7 finder
-        let c_rot_opt = Perspective::create_f64(&outer, 7.0, 7.0);
-
         // Unit vectors per module (finder is 7x7)
         let ux = (outer[1].0 - outer[0].0) / 7.0;
         let uy = (outer[1].1 - outer[0].1) / 7.0;
         let vx = (outer[3].0 - outer[0].0) / 7.0;
         let vy = (outer[3].1 - outer[0].1) / 7.0;
-
         let (origin_x, origin_y) = outer[0];
 
-        let mut read_bits = 0u32;
-        let mut debug_bits = String::new();
-        let mut first_probe_pos = (0.0, 0.0);
-        let mut last_probe_pos = (0.0, 0.0);
-
-        // Format info bit positions (relative to finder, module centers)
-        // These positions are OUTSIDE the 7x7 finder area, so we need to extrapolate
-        let probe_sequence = [
-            (11, 3),
-            (11, 2),
-            (11, 1),
-            (10, 5),
-            (10, 4),
-            (10, 3),
-            (10, 2),
-            (10, 1),
-            (9, 5),
-            (9, 4),
-            (9, 3),
-            (9, 2),
-            (9, 1),
-            (8, 5),
-            (8, 4),
-            (8, 3),
-            (8, 2),
-            (8, 1),
-        ];
-
-        for (i, &(col, row)) in probe_sequence.iter().enumerate() {
-            // Module center coordinates
-            let tx = col as f64 + 0.5;
-            let ty = row as f64 + 0.5;
-
-            // For positions outside the 7x7 finder, we MUST use extrapolation
-            // The perspective transform may not be accurate for these positions
-            // because it was fitted to only the 7x7 finder corners.
-            //
-            // Use linear extrapolation with unit vectors for better accuracy
-            let (px, py) = if col <= 7 && row <= 7 {
-                // Inside finder - can use perspective if available
-                if let Some(ref c) = c_rot_opt {
+        // Sample using projective mapping when the 7x7 homography is well-conditioned
+        // across the adjacent format region (cols 0..12, rows 0..6), and fall back to
+        // linear extrapolation if projective sampling yields no match.
+        let proj_persp = damped_finder_perspective(&outer, 12, 6);
+        let sample_bits = |use_proj: bool| -> (u32, (f64, f64), (f64, f64)) {
+            let mut bits = 0u32;
+            let mut first_pos = (0.0, 0.0);
+            let mut last_pos = (0.0, 0.0);
+            for (i, &(col, row)) in PROBE_SEQUENCE.iter().enumerate() {
+                let tx = col as f64 + 0.5;
+                let ty = row as f64 + 0.5;
+                let (px, py) = if use_proj && let Some(ref c) = proj_persp {
                     c.map_f64(tx, ty)
                 } else {
                     (origin_x + tx * ux + ty * vx, origin_y + tx * uy + ty * vy)
+                };
+                if i == 0 {
+                    first_pos = (px, py);
                 }
-            } else {
-                // Outside finder - must use linear extrapolation
-                (origin_x + tx * ux + ty * vx, origin_y + tx * uy + ty * vy)
-            };
-
-            if i == 0 {
-                first_probe_pos = (px, py);
+                if i == PROBE_SEQUENCE.len() - 1 {
+                    last_pos = (px, py);
+                }
+                let val = get_pixel_safe(img, px, py);
+                bits = (bits << 1) | val;
             }
-            if i == 17 {
-                last_probe_pos = (px, py);
-            }
+            (bits, first_pos, last_pos)
+        };
 
-            let val = get_pixel_safe(img, px, py);
-            read_bits = (read_bits << 1) | val;
-            debug_bits.push(if val == 1 { '1' } else { '0' });
-        }
+        let (proj_bits, first_probe_pos, last_probe_pos) = sample_bits(proj_persp.is_some());
 
         crate::debug_log!(
             "[rMQR] Rot {}: First(11,3)@({:.1},{:.1}) Last(8,1)@({:.1},{:.1}) Bits:{:05X} u=({:.2},{:.2}) v=({:.2},{:.2})",
@@ -353,32 +357,126 @@ where
             first_probe_pos.1,
             last_probe_pos.0,
             last_probe_pos.1,
-            read_bits,
+            proj_bits,
             ux,
             uy,
             vx,
             vy
         );
 
-        if let Some(corrected) = correct_rmqr_format_pattern(read_bits, false) {
-            let data = extract_format_data(corrected, false);
-            let version_idx = (data & 0x1F) as usize;
-            if let Some(info) = RMQR_VERSION_DATA.get(version_idx) {
-                crate::debug_log!(
-                    "[rMQR] Rot {} matched version {} ({}x{}), raw={:05X} corrected={:05X}",
-                    rotation,
-                    version_idx,
-                    info.width,
-                    info.height,
-                    read_bits,
-                    corrected
-                );
-                candidates.push((info.width, info.height, rotation));
+        let mut push_match = |raw_bits: u32, label: &str| -> bool {
+            if let Some(corrected) = correct_rmqr_format_pattern(raw_bits, false) {
+                let data = extract_format_data(corrected, false);
+                let version_idx = (data & 0x1F) as usize;
+                if let Some(info) = RMQR_VERSION_DATA.get(version_idx) {
+                    let cand = (info.width, info.height, rotation);
+                    if !candidates.contains(&cand) {
+                        crate::debug_log!(
+                            "[rMQR] Rot {} ({}) matched version {} ({}x{}), raw={:05X} corrected={:05X}",
+                            rotation,
+                            label,
+                            version_idx,
+                            info.width,
+                            info.height,
+                            raw_bits,
+                            corrected
+                        );
+                        candidates.push(cand);
+                    }
+                    return true;
+                }
+            }
+            false
+        };
+
+        let matched = push_match(proj_bits, if proj_persp.is_some() { "proj" } else { "linear" });
+
+        // If projective sampling found no match, also check linear extrapolation
+        if proj_persp.is_some() && !matched {
+            let (lin_bits, _, _) = sample_bits(false);
+            if lin_bits != proj_bits {
+                push_match(lin_bits, "linear-fallback");
             }
         }
     }
 
     candidates
+}
+
+/// Build a perspective transform from the 7x7 finder outer corners `[TL, TR, BR, BL]`
+/// with Wiener shrinkage on its projective terms `(c[6], c[7])`.
+///
+/// On large finders with real perspective foreshortening, the projective signal exceeds
+/// pixel quantization noise and is preserved almost untouched. On small finders (e.g.
+/// 2-3 px/module), corner quantization noise is smoothly damped toward affine so
+/// long-range extrapolation (up to 139 modules) cannot blow up near a singularity.
+pub(crate) fn damped_finder_perspective(
+    outer: &[(f64, f64); 4],
+    width: usize,
+    height: usize,
+) -> Option<Perspective> {
+    let raw = Perspective::create_f64(outer, 7.0, 7.0)?;
+
+    let u_finder_px = (outer[1].0 - outer[0].0).hypot(outer[1].1 - outer[0].1);
+    let v_finder_px = (outer[3].0 - outer[0].0).hypot(outer[3].1 - outer[0].1);
+    if u_finder_px < 1.0 || v_finder_px < 1.0 {
+        return None;
+    }
+
+    // Corner quantization noise (~1.5px) relative to finder edge length, plus
+    // leverage amplification when extrapolating across a wide/tall symbol.
+    let width_f = width as f64;
+    let height_f = height as f64;
+    let sigma_u = 1.5 / u_finder_px;
+    let sigma_v = 1.5 / v_finder_px;
+    let far_noise_u = sigma_u * (width_f / 7.0);
+    let far_noise_v = sigma_v * (height_f / 7.0);
+
+    let p_u = raw.0[6] * 7.0;
+    let p_v = raw.0[7] * 7.0;
+    let snr_u = (p_u * p_u) / (p_u * p_u + (1.5 * sigma_u).powi(2));
+    let snr_v = (p_v * p_v) / (p_v * p_v + (1.5 * sigma_v).powi(2));
+    let far_damp_u = 1.0 / (1.0 + (far_noise_u / 0.25).powi(2));
+    let far_damp_v = 1.0 / (1.0 + (far_noise_v / 0.25).powi(2));
+    let w_u = snr_u * far_damp_u;
+    let w_v = snr_v * far_damp_v;
+
+    let mut g = (p_u * w_u) / 7.0;
+    let mut h = (p_v * w_v) / 7.0;
+
+    // Ensure full-symbol corner denominators stay safely bounded within [0.35, 3.0]
+    let max_g_pos = 1.8 / width_f.max(1.0);
+    let max_g_neg = -0.55 / width_f.max(1.0);
+    let max_h_pos = 1.8 / height_f.max(1.0);
+    let max_h_neg = -0.55 / height_f.max(1.0);
+    g = g.clamp(max_g_neg, max_g_pos);
+    h = h.clamp(max_h_neg, max_h_pos);
+
+    let d_br = 1.0 + g * width_f + h * height_f;
+    if !(0.35..=3.2).contains(&d_br) {
+        let scale = 0.5;
+        g *= scale;
+        h *= scale;
+    }
+
+    // Exact homography passing through outer[0]=(0,0), outer[1]=(7,0), outer[3]=(0,7)
+    // with projective denominator 1 + g*u + h*v.
+    let (x0, y0) = outer[0];
+    let (x1, y1) = outer[1];
+    let (x3, y3) = outer[3];
+    let d1 = 1.0 + 7.0 * g;
+    let d3 = 1.0 + 7.0 * h;
+
+    Some(Perspective([
+        (x1 * d1 - x0) / 7.0,
+        (x3 * d3 - x0) / 7.0,
+        x0,
+        (y1 * d1 - y0) / 7.0,
+        (y3 * d3 - y0) / 7.0,
+        y0,
+        g,
+        h,
+    ]))
 }
 
 /// Convert inclusive pixel-index corners `[TL, TR, BR, BL]` of the 7x7 finder
@@ -387,25 +485,27 @@ where
 /// Capstone corners are reported as inclusive integer pixel indices of the extreme
 /// dark pixels. Each pixel `(ix, iy)` spans `[ix, ix + 1) x [iy, iy + 1)` with
 /// center `(ix + 0.5, iy + 0.5)`, which is inset by 0.5px from the outer edge of
-/// the finder along both local axes. Expanding outward by 0.5px recovers the exact
-/// 7-module span and prevents systematic module-size underestimation on wide codes.
-fn finder_outer_corners(corners: &[Point; 4]) -> [(f64, f64); 4] {
+/// the finder along both local axes. Expanding outward by 0.5px along each corner's
+/// adjacent edges recovers the exact 7-module span even under shear and perspective.
+pub(crate) fn finder_outer_corners(corners: &[Point; 4]) -> [(f64, f64); 4] {
     let c = corners.map(|p| (f64::from(p.x) + 0.5, f64::from(p.y) + 0.5));
-    let ux = c[1].0 - c[0].0;
-    let uy = c[1].1 - c[0].1;
-    let u_len = ux.hypot(uy);
-    let (uhx, uhy) = if u_len > f64::EPSILON { (ux / u_len, uy / u_len) } else { (0.0, 0.0) };
+    let unit = |a: (f64, f64), b: (f64, f64)| -> (f64, f64) {
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = dx.hypot(dy);
+        if len > f64::EPSILON { (dx / len, dy / len) } else { (0.0, 0.0) }
+    };
 
-    let vx = c[3].0 - c[0].0;
-    let vy = c[3].1 - c[0].1;
-    let v_len = vx.hypot(vy);
-    let (vhx, vhy) = if v_len > f64::EPSILON { (vx / v_len, vy / v_len) } else { (0.0, 0.0) };
+    let top = unit(c[0], c[1]);
+    let bot = unit(c[3], c[2]);
+    let left = unit(c[0], c[3]);
+    let right = unit(c[1], c[2]);
 
     [
-        (c[0].0 - 0.5 * uhx - 0.5 * vhx, c[0].1 - 0.5 * uhy - 0.5 * vhy),
-        (c[1].0 + 0.5 * uhx - 0.5 * vhx, c[1].1 + 0.5 * uhy - 0.5 * vhy),
-        (c[2].0 + 0.5 * uhx + 0.5 * vhx, c[2].1 + 0.5 * uhy + 0.5 * vhy),
-        (c[3].0 - 0.5 * uhx + 0.5 * vhx, c[3].1 - 0.5 * uhy + 0.5 * vhy),
+        (c[0].0 - 0.5 * top.0 - 0.5 * left.0, c[0].1 - 0.5 * top.1 - 0.5 * left.1),
+        (c[1].0 + 0.5 * top.0 - 0.5 * right.0, c[1].1 + 0.5 * top.1 - 0.5 * right.1),
+        (c[2].0 + 0.5 * bot.0 + 0.5 * right.0, c[2].1 + 0.5 * bot.1 + 0.5 * right.1),
+        (c[3].0 - 0.5 * bot.0 + 0.5 * left.0, c[3].1 - 0.5 * bot.1 + 0.5 * left.1),
     ]
 }
 

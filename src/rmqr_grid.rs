@@ -12,7 +12,7 @@ use crate::{
     identify::Point,
     prepare::{ImageBuffer, PreparedImage},
     rmqr_decode::RectBitGrid,
-    rmqr_detect::RmqrRegion,
+    rmqr_detect::{RmqrRegion, damped_finder_perspective, finder_outer_corners},
     rmqr_version_db::get_alignment_positions,
 };
 
@@ -23,8 +23,8 @@ use crate::{
 /// Minimum module size in pixels below which we use enhanced sampling
 const MIN_MODULE_SIZE_FOR_SIMPLE_SAMPLE: f64 = 15.0;
 
-/// Number of pixels to sample in disk/cross pattern for module decision
-const SAMPLE_DISK_RADIUS: f64 = 0.3;
+/// Symbol-space offset for cross sampling inside a module
+const SAMPLE_SYMBOL_OFFSET: f64 = 0.22;
 
 /// Band width in modules for piecewise affine grid
 const BAND_WIDTH_MODULES: usize = 3;
@@ -34,6 +34,9 @@ const SUB_FINDER_SEARCH_RANGE_MODULES: f64 = 8.0;
 
 /// Sub-finder acceptance threshold
 const SUB_FINDER_ACCEPTANCE_THRESHOLD: f64 = 0.7;
+
+/// Score threshold above which single-scale sub-finder search is already confident
+const SUB_FINDER_HIGH_CONFIDENCE: f64 = 0.88;
 
 // ============================================================================
 // DATA STRUCTURES
@@ -87,10 +90,8 @@ impl BandTransform {
 // ============================================================================
 
 impl RmqrGridLocation {
-    /// Create grid using PATTERN-FOLLOWING approach
-    ///
-    /// Key principle: Do NOT use projection to infer module positions.
-    /// Instead, find actual pattern centers in the image and derive grid from them.
+    /// Create grid using pattern-following landmark matching and corner-based
+    /// projective optimization.
     pub fn from_region<S>(img: &PreparedImage<S>, region: &RmqrRegion) -> Option<Self>
     where
         S: ImageBuffer,
@@ -101,8 +102,6 @@ impl RmqrGridLocation {
             region.height
         );
 
-        // STEP 1: Get the main finder center (this is reliable from capstone detection)
-        // The finder is 7x7 modules, its center is at module (3.5, 3.5)
         let finder_center = region.main_finder.center;
         crate::debug_log!(
             "[rMQR Grid] Main finder center: ({}, {})",
@@ -110,114 +109,263 @@ impl RmqrGridLocation {
             finder_center.y
         );
 
-        // STEP 2: Derive local module axes and module size from the region hull
-        let tl = (f64::from(region.corners[0].x), f64::from(region.corners[0].y));
-        let tr = (f64::from(region.corners[1].x), f64::from(region.corners[1].y));
-        let br = (f64::from(region.corners[2].x), f64::from(region.corners[2].y));
-        let bl = (f64::from(region.corners[3].x), f64::from(region.corners[3].y));
-
         let width_f = region.width as f64;
         let height_f = region.height as f64;
         if width_f <= 0.0 || height_f <= 0.0 {
             return None;
         }
 
-        let est_ux = (tr.0 - tl.0) / width_f;
-        let est_uy = (tr.1 - tl.1) / width_f;
-        let est_vx = (bl.0 - tl.0) / height_f;
-        let est_vy = (bl.1 - tl.1) / height_f;
+        // STEP 1: Build initial sub-pixel corners and perspective from the rotated 7x7 finder.
+        let finder_outer = finder_outer_corners(&region.main_finder.corners);
+        let init_persp = damped_finder_perspective(&finder_outer, region.width, region.height)
+            .or_else(|| Perspective::create(&region.corners, width_f, height_f))?;
 
-        let u_len = est_ux.hypot(est_uy);
-        let v_len = est_vx.hypot(est_vy);
-        let module_size_est = if u_len > f64::EPSILON && v_len > f64::EPSILON {
-            (u_len + v_len) * 0.5
-        } else {
-            let finder_corners = &region.main_finder.corners;
-            let dx = f64::from(finder_corners[2].x - finder_corners[0].x);
-            let dy = f64::from(finder_corners[2].y - finder_corners[0].y);
-            let finder_diagonal = dx.hypot(dy);
-            finder_diagonal / (7.0 * std::f64::consts::SQRT_2)
-        };
+        let init_corners = [
+            init_persp.map_f64(0.0, 0.0),
+            init_persp.map_f64(width_f, 0.0),
+            init_persp.map_f64(width_f, height_f),
+            init_persp.map_f64(0.0, height_f),
+        ];
+
+        // Estimate finder module size from the 7x7 outer edges
+        let finder_ux = (finder_outer[1].0 - finder_outer[0].0) / 7.0;
+        let finder_uy = (finder_outer[1].1 - finder_outer[0].1) / 7.0;
+        let finder_vx = (finder_outer[3].0 - finder_outer[0].0) / 7.0;
+        let finder_vy = (finder_outer[3].1 - finder_outer[0].1) / 7.0;
+        let module_size_est = (finder_ux.hypot(finder_uy) + finder_vx.hypot(finder_vy)) * 0.5;
+        if module_size_est <= f64::EPSILON {
+            return None;
+        }
 
         crate::debug_log!("[rMQR Grid] Module size estimate from finder: {:.2}px", module_size_est);
-
-        // DEBUG: Log the region corners for perspective analysis
         crate::debug_log!(
-            "[rMQR Grid] Region corners: TL({},{}), TR({},{}), BR({},{}), BL({},{})",
-            region.corners[0].x,
-            region.corners[0].y,
-            region.corners[1].x,
-            region.corners[1].y,
-            region.corners[2].x,
-            region.corners[2].y,
-            region.corners[3].x,
-            region.corners[3].y
+            "[rMQR Grid] Region corners: TL({:.1},{:.1}), TR({:.1},{:.1}), BR({:.1},{:.1}), BL({:.1},{:.1})",
+            init_corners[0].0,
+            init_corners[0].1,
+            init_corners[1].0,
+            init_corners[1].1,
+            init_corners[2].0,
+            init_corners[2].1,
+            init_corners[3].0,
+            init_corners[3].1
         );
 
-        // STEP 3: Search for actual sub-finder center to refine the geometry.
-        // Compute sub-pixel estimate directly from the region hull to avoid
-        // integer rounding bias before refinement.
-        let sub_est_x = tl.0 + (width_f - 2.5) * est_ux + (height_f - 2.5) * est_vx;
-        let sub_est_y = tl.1 + (width_f - 2.5) * est_uy + (height_f - 2.5) * est_vy;
+        // STEP 2: Predict sub-finder center and local Jacobian basis at (W - 2.5, H - 2.5).
+        let sub_u = width_f - 2.5;
+        let sub_v = height_f - 2.5;
+        let (sub_est_x, sub_est_y) = init_persp.map_f64(sub_u, sub_v);
+        let sub_pu = init_persp.map_f64(sub_u + 1.0, sub_v);
+        let sub_pv = init_persp.map_f64(sub_u, sub_v + 1.0);
+        let sub_ux = sub_pu.0 - sub_est_x;
+        let sub_uy = sub_pu.1 - sub_est_y;
+        let sub_vx = sub_pv.0 - sub_est_x;
+        let sub_vy = sub_pv.1 - sub_est_y;
 
-        crate::debug_log!(
-            "[rMQR Grid] Estimated sub-finder position: ({:.1}, {:.1})",
-            sub_est_x,
-            sub_est_y
+        // Also compute affine sub-finder prediction so the search window bridges both
+        // projective and affine hypotheses under heavy perspective or small finders.
+        let affine_sub = (
+            finder_outer[0].0 + sub_u * finder_ux + sub_v * finder_vx,
+            finder_outer[0].1 + sub_u * finder_uy + sub_v * finder_vy,
         );
 
-        let actual_sub_center = search_for_sub_finder_center(
-            img,
+        crate::debug_log!(
+            "[rMQR Grid] Estimated sub-finder position: ({:.1}, {:.1}), local u=({:.2},{:.2}), v=({:.2},{:.2})",
             sub_est_x,
             sub_est_y,
-            est_ux,
-            est_uy,
-            est_vx,
-            est_vy,
-            module_size_est,
+            sub_ux,
+            sub_uy,
+            sub_vx,
+            sub_vy
+        );
+
+        let found_sub = search_for_sub_finder_center(
+            img,
+            (sub_est_x, sub_est_y),
+            affine_sub,
+            (sub_ux, sub_uy),
+            (sub_vx, sub_vy),
             region.width,
         );
 
+        let actual_sub_center = found_sub.map_or((sub_est_x, sub_est_y), |(pt, _)| pt);
         crate::debug_log!(
-            "[rMQR Grid] Actual sub-finder center found: ({:.1}, {:.1})",
+            "[rMQR Grid] Actual sub-finder center: ({:.1}, {:.1}) (matched={})",
             actual_sub_center.0,
-            actual_sub_center.1
+            actual_sub_center.1,
+            found_sub.is_some()
         );
 
-        // Calculate the vector offset between estimated and actual sub-finder
-        let shift_x = actual_sub_center.0 - sub_est_x;
-        let shift_y = actual_sub_center.1 - sub_est_y;
+        // STEP 3: Build candidate 4-corner quads and pick the best by structural fitness.
+        let pattern = build_rmqr_fitness_pattern(region.width, region.height);
+        let multi_sample = module_size_est >= 3.0;
+        let samples_per_cell = if multi_sample { 5 } else { 1 };
+        let max_possible: i32 = pattern.iter().map(|c| c.weight.abs() * samples_per_cell).sum();
 
-        crate::debug_log!("[rMQR Grid] Sub-finder shift: ({:.1}, {:.1})", shift_x, shift_y);
+        let mut candidates: Vec<[(f64, f64); 4]> = Vec::with_capacity(8);
+        candidates.push(init_corners);
 
-        // Apply this shift to the Right-Side corners (TR and BR).
-        // This preserves the detector's perspective "shape" (trapezoid height difference)
-        // while correcting the length/width to match the actual pattern.
-        let refined_corners_f64 =
-            [tl, (tr.0 + shift_x, tr.1 + shift_y), (br.0 + shift_x, br.1 + shift_y), bl];
+        if let Some((sub_center, sub_scale)) = found_sub {
+            // Hypothesis A: Exact 4-point projective homography through F0, F1, F3 and sub-finder S.
+            if let Some(proj_corners) = corners_from_three_and_sub(
+                finder_outer[0],
+                finder_outer[1],
+                finder_outer[3],
+                7.0,
+                7.0,
+                sub_center,
+                region.width,
+                region.height,
+            ) {
+                candidates.push(proj_corners);
+            }
+
+            // Hypothesis B: Similarity transform (rotate + scale) around TL so sub_est maps to S.
+            if let Some(sim_corners) =
+                corners_by_similarity_to_sub(&init_corners, (sub_est_x, sub_est_y), sub_center)
+            {
+                candidates.push(sim_corners);
+            }
+
+            // Hypothesis C: Pure right-edge translation shift (exact for horizontal shear).
+            let shift_x = sub_center.0 - sub_est_x;
+            let shift_y = sub_center.1 - sub_est_y;
+            candidates.push([
+                init_corners[0],
+                (init_corners[1].0 + shift_x, init_corners[1].1 + shift_y),
+                (init_corners[2].0 + shift_x, init_corners[2].1 + shift_y),
+                init_corners[3],
+            ]);
+
+            // Hypothesis D: Estimate TR directly from the sub-finder by stepping up the right
+            // edge using the local Jacobian axes scaled by `sub_scale`, then solve from (TL, TR, BL, S).
+            let tr_from_sub = (
+                sub_center.0 + 2.5 * sub_ux * sub_scale - sub_v * sub_vx * sub_scale,
+                sub_center.1 + 2.5 * sub_uy * sub_scale - sub_v * sub_vy * sub_scale,
+            );
+            if let Some(quad) = corners_from_three_and_sub(
+                init_corners[0],
+                tr_from_sub,
+                init_corners[3],
+                width_f,
+                height_f,
+                sub_center,
+                region.width,
+                region.height,
+            ) {
+                candidates.push(quad);
+            }
+        }
+
+        let eval_quad = |quad: [(f64, f64); 4]| -> Option<i32> {
+            let p = Perspective::create_f64(&quad, width_f, height_f)?;
+            if !is_valid_symbol_perspective(&p, width_f, height_f) {
+                return None;
+            }
+            Some(rmqr_fitness(img, &p, &pattern, multi_sample))
+        };
+
+        let mut best_corners = init_corners;
+        let mut best_fitness = i32::MIN;
+        for cand in candidates {
+            if let Some(score) = eval_quad(cand)
+                && score > best_fitness
+            {
+                best_fitness = score;
+                best_corners = cand;
+            }
+        }
+
+        // STEP 3b: If structural fitness is still below 92% (e.g. heavy keystone or wide
+        // perspective where TR and BR drift independently), locate the Top-Right corner
+        // finder bracket (`┐`) directly using the exact right-edge vector from candidate
+        // TR to the already-located sub-finder `S`, and solve from (TL, TR, BL, S).
+        if let Some((sub_center, sub_scale)) = found_sub
+            && max_possible > 0
+            && f64::from(best_fitness) < f64::from(max_possible) * 0.92
+        {
+            let right_u = (sub_ux * sub_scale, sub_uy * sub_scale);
+            let right_v = (sub_vx * sub_scale, sub_vy * sub_scale);
+            let tr_from_sub = (
+                sub_center.0 + 2.5 * right_u.0 - sub_v * right_v.0,
+                sub_center.1 + 2.5 * right_u.1 - sub_v * right_v.1,
+            );
+
+            let tr_cands = search_for_tr_corner_candidates(
+                img,
+                tr_from_sub,
+                best_corners[1],
+                right_u,
+                right_v,
+                sub_center,
+                region.width,
+                region.height,
+            );
+            crate::debug_log!(
+                "[rMQR Grid] TR search from ({:.1},{:.1})..({:.1},{:.1}) found {} cands (best_fitness={}/{})",
+                tr_from_sub.0,
+                tr_from_sub.1,
+                best_corners[1].0,
+                best_corners[1].1,
+                tr_cands.len(),
+                best_fitness,
+                max_possible
+            );
+
+            for tr_cand in tr_cands {
+                let quad_opt = corners_from_three_and_sub(
+                    init_corners[0],
+                    tr_cand,
+                    init_corners[3],
+                    width_f,
+                    height_f,
+                    sub_center,
+                    region.width,
+                    region.height,
+                );
+                if let Some(quad) = quad_opt
+                    && let Some(score) = eval_quad(quad)
+                {
+                    crate::debug_log!(
+                        "[rMQR Grid]   TR cand ({:.1},{:.1}) -> BR({:.1},{:.1}) score={}",
+                        tr_cand.0,
+                        tr_cand.1,
+                        quad[2].0,
+                        quad[2].1,
+                        score
+                    );
+                    if score > best_fitness {
+                        best_fitness = score;
+                        best_corners = quad;
+                    }
+                }
+            }
+        }
+
+        // STEP 4: Corner-based perspective/shear optimization against all fixed rMQR patterns.
+        let refined_corners_f64 = jiggle_rmqr_corners(
+            img,
+            best_corners,
+            region.width,
+            region.height,
+            module_size_est,
+            &pattern,
+            multi_sample,
+        );
         let refined_corners =
             refined_corners_f64.map(|(x, y)| Point { x: round_to_i32(x), y: round_to_i32(y) });
 
-        if shift_x.abs() > 2.0 || shift_y.abs() > 2.0 {
-            crate::debug_log!(
-                "[rMQR Grid] Refined corners by shift ({:.1}, {:.1}) based on Sub-Finder",
-                shift_x,
-                shift_y
-            );
-            crate::debug_log!(
-                "[rMQR Grid] Refined corners: TL({},{}), TR({},{}), BR({},{}), BL({},{})",
-                refined_corners[0].x,
-                refined_corners[0].y,
-                refined_corners[1].x,
-                refined_corners[1].y,
-                refined_corners[2].x,
-                refined_corners[2].y,
-                refined_corners[3].x,
-                refined_corners[3].y
-            );
-        }
+        crate::debug_log!(
+            "[rMQR Grid] Refined corners: TL({},{}), TR({},{}), BR({},{}), BL({},{})",
+            refined_corners[0].x,
+            refined_corners[0].y,
+            refined_corners[1].x,
+            refined_corners[1].y,
+            refined_corners[2].x,
+            refined_corners[2].y,
+            refined_corners[3].x,
+            refined_corners[3].y
+        );
 
-        // STEP 4: Create Perspective from REFINED sub-pixel corners.
         let perspective = match Perspective::create_f64(&refined_corners_f64, width_f, height_f) {
             Some(p) => p,
             None => {
@@ -226,13 +374,12 @@ impl RmqrGridLocation {
             }
         };
 
-        // DEBUG: Verify perspective by mapping some known points
         let p00 = perspective.map(0.0, 0.0);
-        let p_w0 = perspective.map(region.width as f64, 0.0);
-        let p_wh = perspective.map(region.width as f64, region.height as f64);
-        let p0h = perspective.map(0.0, region.height as f64);
+        let p_w0 = perspective.map(width_f, 0.0);
+        let p_wh = perspective.map(width_f, height_f);
+        let p0h = perspective.map(0.0, height_f);
         crate::debug_log!(
-            "[rMQR Grid] Perspective verification: (0,0)->({:.1},{:.1}), (w,0)->({:.1},{:.1}), (w,h)->({:.1},{:.1}), (0,h)->({:.1},{:.1})",
+            "[rMQR Grid] Perspective verification: (0,0)->({},{}), (w,0)->({},{}), (w,h)->({},{}), (0,h)->({},{})",
             p00.x,
             p00.y,
             p_w0.x,
@@ -243,24 +390,15 @@ impl RmqrGridLocation {
             p0h.y
         );
 
-        // Calculate average module size for thresholding
-        let pixel_dx = actual_sub_center.0 - finder_center.x as f64;
-        let pixel_dy = actual_sub_center.1 - finder_center.y as f64;
-        let sub_module_x = region.width as f64 - 2.5;
-        let sub_module_y = region.height as f64 - 2.5;
-        let module_dx = sub_module_x - 3.5;
-        let module_dy = sub_module_y - 3.5;
-
-        let pixel_dist = pixel_dx.hypot(pixel_dy);
-        let module_dist = module_dx.hypot(module_dy);
+        let mapped_finder = perspective.map_f64(3.5, 3.5);
+        let mapped_sub = perspective.map_f64(sub_u, sub_v);
+        let pixel_dist = (mapped_sub.0 - mapped_finder.0).hypot(mapped_sub.1 - mapped_finder.1);
+        let module_dist = (sub_u - 3.5).hypot(sub_v - 3.5);
         let module_size =
             if module_dist > 0.0 { pixel_dist / module_dist } else { module_size_est };
 
         crate::debug_log!("[rMQR Grid] Measured module size (avg): {:.2}px", module_size);
 
-        // STEP 5: Create bands derived from the PERSPECTIVE.
-        // This handles perspective distortion correctly by sampling the perspective transform
-        // locally, while the corner refinement ensures the bands span the correct total width.
         let bands = create_simple_bands_from_perspective(
             region.width,
             region.height,
@@ -290,37 +428,43 @@ impl RmqrGridLocation {
 // PATTERN-FOLLOWING HELPER FUNCTIONS
 // ============================================================================
 
-/// Search for the actual sub-finder center using orientation-aware sparse sampling.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper carries estimated center, local basis vectors, module size, and width"
-)]
+/// Search for the actual sub-finder center using orientation-, shear-, and
+/// perspective-aware local basis vectors with a multi-scale fallback.
+/// Returns `Some(((cx, cy), matched_scale))` on match.
 fn search_for_sub_finder_center<S>(
     img: &PreparedImage<S>,
-    est_x: f64,
-    est_y: f64,
-    ux: f64,
-    uy: f64,
-    vx: f64,
-    vy: f64,
-    module_size: f64,
+    est: (f64, f64),
+    affine_est: (f64, f64),
+    u_vec: (f64, f64),
+    v_vec: (f64, f64),
     symbol_width: usize,
-) -> (f64, f64)
+) -> Option<((f64, f64), f64)>
 where
     S: ImageBuffer,
 {
-    // Stepping by 1/4 module size guarantees we land within the "sweet spot" (center 50%)
-    // of the modules at least once.
-    let search_step = (module_size / 4.0).max(0.5);
+    let local_ms = (u_vec.0.hypot(u_vec.1) + v_vec.0.hypot(v_vec.1)) * 0.5;
+    if local_ms <= f64::EPSILON {
+        return None;
+    }
 
-    // Widen search range proportionally for very wide symbols so small angle or
-    // perspective drift across 139 modules stays within the window.
-    let range_modules = (symbol_width as f64 * 0.08).max(SUB_FINDER_SEARCH_RANGE_MODULES);
-    let search_range = module_size * range_modules;
-    let start_x = (est_x - search_range).max(0.0);
-    let start_y = (est_y - search_range).max(0.0);
-    let end_x = (est_x + search_range).min(img.width() as f64 - 1.0);
-    let end_y = (est_y + search_range).min(img.height() as f64 - 1.0);
+    // Stepping by 1/4 local module size guarantees landing inside the center dot.
+    let search_step = (local_ms / 4.0).max(0.5);
+
+    let max_x = (img.width() as f64 - 1.0).max(0.0);
+    let max_y = (img.height() as f64 - 1.0).max(0.0);
+
+    let make_bounds = |range_mods: f64| -> (f64, f64, f64, f64) {
+        let search_range = local_ms * range_mods;
+        let bridge_margin = local_ms * 3.0;
+        let sx = (est.0 - search_range).min(affine_est.0 - bridge_margin).clamp(0.0, max_x);
+        let sy = (est.1 - search_range).min(affine_est.1 - bridge_margin).clamp(0.0, max_y);
+        let ex = (est.0 + search_range).max(affine_est.0 + bridge_margin).clamp(0.0, max_x);
+        let ey = (est.1 + search_range).max(affine_est.1 + bridge_margin).clamp(0.0, max_y);
+        (sx, sy, ex, ey)
+    };
+
+    let (start_x, start_y, end_x, end_y) =
+        make_bounds((symbol_width as f64 * 0.12).max(SUB_FINDER_SEARCH_RANGE_MODULES));
 
     crate::debug_log!(
         "[rMQR Grid] Sub-finder search: range=({:.0},{:.0}) to ({:.0},{:.0}), step={:.1}",
@@ -331,46 +475,91 @@ where
         search_step
     );
 
-    let mut best_x = est_x;
-    let mut best_y = est_y;
+    let mut best_x = est.0;
+    let mut best_y = est.1;
     let mut best_score = 0.0;
-    let mut candidates_found = 0;
+    let mut best_scale = 1.0;
+    let mut candidates_found = 0usize;
 
-    // Search Loop
-    let mut y = start_y;
-    while y <= end_y {
-        let mut x = start_x;
-        while x <= end_x {
-            // Fast-Fail Check
-            if is_pixel_black(img, x, y) {
-                let score = score_sub_finder_fast(img, x, y, ux, uy, vx, vy, module_size);
+    let run_pass = |bounds: (f64, f64, f64, f64),
+                    scale: f64,
+                    best_score: &mut f64,
+                    best_x: &mut f64,
+                    best_y: &mut f64,
+                    best_scale: &mut f64,
+                    candidates_found: &mut usize| {
+        let (sx, sy, ex, ey) = bounds;
+        let su = (u_vec.0 * scale, u_vec.1 * scale);
+        let sv = (v_vec.0 * scale, v_vec.1 * scale);
+        let scaled_ms = local_ms * scale;
+        let step = (scaled_ms / 4.0).max(0.5);
 
-                if score > 0.5 {
-                    candidates_found += 1;
+        let mut y = sy;
+        while y <= ey {
+            let mut x = sx;
+            while x <= ex {
+                if is_pixel_black(img, x, y) {
+                    let score = score_sub_finder_fast(img, x, y, su, sv, scaled_ms);
+                    if score > 0.5 {
+                        *candidates_found += 1;
+                    }
+                    if score > *best_score {
+                        *best_score = score;
+                        *best_x = x;
+                        *best_y = y;
+                        *best_scale = scale;
+                    }
                 }
-
-                if score > best_score {
-                    best_score = score;
-                    best_x = x;
-                    best_y = y;
-                }
+                x += step;
             }
-            x += search_step;
+            y += step;
         }
-        y += search_step;
+    };
+
+    run_pass(
+        (start_x, start_y, end_x, end_y),
+        1.0,
+        &mut best_score,
+        &mut best_x,
+        &mut best_y,
+        &mut best_scale,
+        &mut candidates_found,
+    );
+
+    // If the nominal window/scale didn't yield a high-confidence hit (e.g., strong
+    // left/right perspective foreshortening on a wide symbol where the initial finder
+    // homography was damped), widen both the search window and local scale range.
+    if best_score < SUB_FINDER_HIGH_CONFIDENCE {
+        let wide_bounds = make_bounds((symbol_width as f64 * 0.30).max(12.0));
+        for scale in [1.0, 0.70, 0.85, 1.20, 1.40] {
+            run_pass(
+                wide_bounds,
+                scale,
+                &mut best_score,
+                &mut best_x,
+                &mut best_y,
+                &mut best_scale,
+                &mut candidates_found,
+            );
+            if best_score >= 0.96 {
+                break;
+            }
+        }
     }
 
     crate::debug_log!(
-        "[rMQR Grid] Sub-finder search found {} candidates, best score: {:.3} at ({:.1}, {:.1})",
+        "[rMQR Grid] Sub-finder search found {} candidates, best score: {:.3} (scale={:.2}) at ({:.1}, {:.1})",
         candidates_found,
         best_score,
+        best_scale,
         best_x,
         best_y
     );
 
-    // Refinement - lowered threshold for perspective-distorted images
     if best_score > SUB_FINDER_ACCEPTANCE_THRESHOLD {
-        let (cx, cy) = find_black_centroid(img, best_x, best_y, module_size);
+        let su = (u_vec.0 * best_scale, u_vec.1 * best_scale);
+        let sv = (v_vec.0 * best_scale, v_vec.1 * best_scale);
+        let (cx, cy) = find_black_centroid_oriented(img, best_x, best_y, su, sv);
         crate::debug_log!(
             "[rMQR Fast] Sub-finder Match: ({:.1}, {:.1}) Score: {:.4} -> Refined: ({:.1}, {:.1})",
             best_x,
@@ -379,119 +568,81 @@ where
             cx,
             cy
         );
-        return (cx, cy);
-    } else {
-        crate::debug_log!(
-            "[rMQR Fast] Sub-finder Match: best_score {} too low (threshold {})",
-            best_score,
-            SUB_FINDER_ACCEPTANCE_THRESHOLD
-        );
+        return Some(((cx, cy), best_scale));
     }
 
-    (est_x, est_y)
+    crate::debug_log!(
+        "[rMQR Fast] Sub-finder Match: best_score {:.3} too low (threshold {})",
+        best_score,
+        SUB_FINDER_ACCEPTANCE_THRESHOLD
+    );
+    None
 }
 
-/// Scores a candidate 5x5 sub-finder center along the symbol's oriented `(u, v)` axes.
-/// Focuses on the inner 50% of each module (or exact center for small modules) to avoid
-/// boundary aliasing across arbitrary rotations.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal scorer takes candidate center, oriented basis vectors, and module size"
-)]
+/// Scores a candidate 5x5 sub-finder center along oriented local `(u, v)` axes.
+///
+/// All intra-module samples are placed in local `(u, v)` coordinates so the scorer
+/// stays inside each module's interior even under severe rotation, shear, or perspective.
+/// Quiet-zone checks cover the immediate 1-module L-border (`col == 3` / `row == 3`),
+/// avoiding dark backgrounds beyond tight 2-module quiet zones.
 fn score_sub_finder_fast<S>(
     img: &PreparedImage<S>,
     cx: f64,
     cy: f64,
-    ux: f64,
-    uy: f64,
-    vx: f64,
-    vy: f64,
-    ms: f64,
+    u_vec: (f64, f64),
+    v_vec: (f64, f64),
+    local_ms: f64,
 ) -> f64
 where
     S: ImageBuffer,
 {
-    let mut center_black = 0;
-    let mut center_total = 0;
-    let mut inner_black = 0;
-    let mut inner_total = 0;
-    let mut outer_black = 0;
-    let mut outer_total = 0;
-    let mut quiet_black = 0;
-    let mut quiet_total = 0;
+    const CROSS_OFFSETS: [(f64, f64); 5] =
+        [(0.0, 0.0), (-0.25, 0.0), (0.25, 0.0), (0.0, -0.25), (0.0, 0.25)];
+    const CENTER_ONLY: [(f64, f64); 1] = [(0.0, 0.0)];
 
-    let sample_margin = ms * 0.25;
-    let scan_step = (ms / 3.0).max(1.0);
+    let mut center_black = 0u32;
+    let mut center_total = 0u32;
+    let mut inner_black = 0u32;
+    let mut inner_total = 0u32;
+    let mut outer_black = 0u32;
+    let mut outer_total = 0u32;
+    let mut quiet_black = 0u32;
+    let mut quiet_total = 0u32;
+
     let img_w = img.width() as f64;
     let img_h = img.height() as f64;
+    let offsets: &[(f64, f64)] = if local_ms < 3.5 { &CENTER_ONLY } else { &CROSS_OFFSETS };
 
-    let mut record = |in_finder: bool, row: i32, col: i32, px: f64, py: f64| {
-        if px >= 0.0 && py >= 0.0 && px < img_w && py < img_h {
-            let is_black = img.get_pixel_byte(trunc_to_usize(px), trunc_to_usize(py)) != 0;
+    // 5x5 sub-finder (rows -2..=2, cols -2..=2) + 1-module outer quiet L-border (col 3 / row 3)
+    for row in -2i32..=3i32 {
+        for col in -2i32..=3i32 {
+            let in_finder = (-2..=2).contains(&row) && (-2..=2).contains(&col);
+            let dist = row.abs().max(col.abs());
 
-            if in_finder {
-                let dist = row.abs().max(col.abs());
-                if dist == 0 {
-                    center_total += 1;
-                    if is_black {
-                        center_black += 1;
-                    }
-                } else if dist == 1 {
-                    inner_total += 1;
-                    if is_black {
-                        inner_black += 1;
+            for &(du, dv) in offsets {
+                let u = f64::from(col) + du;
+                let v = f64::from(row) + dv;
+                let px = cx + u * u_vec.0 + v * v_vec.0;
+                let py = cy + u * u_vec.1 + v * v_vec.1;
+                if px < 0.0 || py < 0.0 || px >= img_w || py >= img_h {
+                    continue;
+                }
+                let is_black = img.get_pixel_byte(trunc_to_usize(px), trunc_to_usize(py)) != 0;
+
+                if in_finder {
+                    if dist == 0 {
+                        center_total += 1;
+                        center_black += u32::from(is_black);
+                    } else if dist == 1 {
+                        inner_total += 1;
+                        inner_black += u32::from(is_black);
+                    } else {
+                        outer_total += 1;
+                        outer_black += u32::from(is_black);
                     }
                 } else {
-                    outer_total += 1;
-                    if is_black {
-                        outer_black += 1;
-                    }
-                }
-            } else {
-                quiet_total += 1;
-                if is_black {
-                    quiet_black += 1;
-                }
-            }
-        }
-    };
-
-    // Iterate over relevant modules (7x7 grid: 5x5 Sub-finder + outer Quiet Zones)
-    // Sub-finder is 5x5: BBBBB, BWWWB, BWBWB, BWWWB, BBBBB
-    // In symbol space, the quiet zone lies beyond col=2 (cols 3..=4) and row=2 (rows 3..=4).
-    for row in -2i32..=4i32 {
-        for col in -2i32..=4i32 {
-            // Filter: Only check relevant L-shape areas
-            let in_finder = (-2..=2).contains(&row) && (-2..=2).contains(&col);
-            let in_quiet_r = (col == 3 || col == 4) && (-2..=2).contains(&row);
-            let in_quiet_b = (row == 3 || row == 4) && (-2..=2).contains(&col);
-
-            if !in_finder && !in_quiet_r && !in_quiet_b {
-                continue;
-            }
-
-            // Oriented module center in image space
-            let mod_cx = cx + f64::from(col) * ux + f64::from(row) * vx;
-            let mod_cy = cy + f64::from(col) * uy + f64::from(row) * vy;
-
-            if ms < 4.0 {
-                // For small modules, sample the module center directly to stay inside the cell
-                record(in_finder, row, col, mod_cx, mod_cy);
-            } else {
-                // Sampling box (inner 50% of module)
-                let start_px = (mod_cx - ms * 0.5 + sample_margin).floor();
-                let end_px = (mod_cx + ms * 0.5 - sample_margin).ceil();
-                let start_py = (mod_cy - ms * 0.5 + sample_margin).floor();
-                let end_py = (mod_cy + ms * 0.5 - sample_margin).ceil();
-
-                let mut py = start_py;
-                while py < end_py {
-                    let mut px = start_px;
-                    while px < end_px {
-                        record(in_finder, row, col, px, py);
-                        px += scan_step;
-                    }
-                    py += scan_step;
+                    quiet_total += 1;
+                    quiet_black += u32::from(is_black);
                 }
             }
         }
@@ -501,28 +652,668 @@ where
         return 0.0;
     }
 
-    // Ratios
-    let r_center = center_black as f64 / center_total as f64;
-    let r_inner = inner_black as f64 / inner_total as f64;
-    let r_outer = outer_black as f64 / outer_total as f64;
-    let r_quiet = quiet_black as f64 / quiet_total as f64;
+    let r_center = f64::from(center_black) / f64::from(center_total);
+    let r_inner = f64::from(inner_black) / f64::from(inner_total);
+    let r_outer = f64::from(outer_black) / f64::from(outer_total);
+    let r_quiet = f64::from(quiet_black) / f64::from(quiet_total);
 
-    // IMPROVED: More tolerant thresholds for perspective-distorted images
-    if r_center < 0.4 {
+    if r_center < 0.5 || r_inner > 0.45 || r_outer < 0.55 || r_quiet > 0.45 {
         return 0.0;
-    } // Center must be mostly black
-    if r_inner > 0.5 {
-        return 0.0;
-    } // Inner must be mostly white
-    if r_outer < 0.4 {
-        return 0.0;
-    } // Outer must be mostly black
-    if r_quiet > 0.5 {
-        return 0.0;
-    } // Quiet must be mostly white
+    }
 
-    // Final Normalized Score
     (r_center + (1.0 - r_inner) + r_outer + (1.0 - r_quiet)) / 4.0
+}
+
+/// Compute the sub-pixel centroid of the sub-finder's 1x1 black center dot by
+/// averaging black pixels inside `[-0.85, +0.85]^2` in local `(u, v)` coordinates.
+///
+/// Because the center dot (`[-0.5, 0.5]^2`) is surrounded by a full 1-module white
+/// ring up to `±1.5`, the `±0.85` parallelogram isolates the center dot without
+/// touching the outer black ring under arbitrary rotation, shear, or perspective.
+fn find_black_centroid_oriented<S>(
+    img: &PreparedImage<S>,
+    cx: f64,
+    cy: f64,
+    u_vec: (f64, f64),
+    v_vec: (f64, f64),
+) -> (f64, f64)
+where
+    S: ImageBuffer,
+{
+    let det = u_vec.0 * v_vec.1 - u_vec.1 * v_vec.0;
+    if det.abs() < f64::EPSILON {
+        return (cx, cy);
+    }
+
+    let extent = 0.85;
+    let half_w = (u_vec.0.abs() + v_vec.0.abs()) * extent;
+    let half_h = (u_vec.1.abs() + v_vec.1.abs()) * extent;
+
+    let max_x = img.width().saturating_sub(1);
+    let max_y = img.height().saturating_sub(1);
+    let sx_min = trunc_to_usize((cx - half_w).floor()).min(max_x);
+    let sx_max = trunc_to_usize((cx + half_w).ceil()).min(max_x);
+    let sy_min = trunc_to_usize((cy - half_h).floor()).min(max_y);
+    let sy_max = trunc_to_usize((cy + half_h).ceil()).min(max_y);
+
+    let inv_det = 1.0 / det;
+    let mut tx = 0.0;
+    let mut ty = 0.0;
+    let mut tm = 0.0;
+
+    for py in sy_min..=sy_max {
+        let dy = (py as f64 + 0.5) - cy;
+        for px in sx_min..=sx_max {
+            if img.get_pixel_byte(px, py) == 0 {
+                continue;
+            }
+            let dx = (px as f64 + 0.5) - cx;
+            let du = (dx * v_vec.1 - dy * v_vec.0) * inv_det;
+            let dv = (u_vec.0 * dy - u_vec.1 * dx) * inv_det;
+            if du.abs() <= extent && dv.abs() <= extent {
+                tx += px as f64 + 0.5;
+                ty += py as f64 + 0.5;
+                tm += 1.0;
+            }
+        }
+    }
+
+    if tm > 0.0 { (tx / tm, ty / tm) } else { (cx, cy) }
+}
+
+/// Search along an oriented strip spanning `tr_est_a` and `tr_est_b` for the Top-Right
+/// corner finder (`┐` at symbol `(W, 0)`), deriving the exact right-edge `v` vector at
+/// every candidate `(cx, cy)` directly from the already-located sub-finder `sub_center`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal landmark search carries two TR anchor estimates, local basis vectors, sub-finder center, and symbol dimensions"
+)]
+fn search_for_tr_corner_candidates<S>(
+    img: &PreparedImage<S>,
+    tr_est_a: (f64, f64),
+    tr_est_b: (f64, f64),
+    u_vec: (f64, f64),
+    v_vec: (f64, f64),
+    sub_center: (f64, f64),
+    symbol_width: usize,
+    symbol_height: usize,
+) -> Vec<(f64, f64)>
+where
+    S: ImageBuffer,
+{
+    const BLACK_CELLS: [(f64, f64); 5] =
+        [(-2.5, 0.5), (-1.5, 0.5), (-0.5, 0.5), (-0.5, 1.5), (-0.5, 2.5)];
+    const WHITE_CELLS: [(f64, f64); 10] = [
+        (-1.5, 1.5),
+        (-2.5, -0.5),
+        (-1.5, -0.5),
+        (-0.5, -0.5),
+        (0.5, -0.5),
+        (0.5, 0.5),
+        (0.5, 1.5),
+        (0.5, 2.5),
+        (1.5, 0.5),
+        (1.5, 1.5),
+    ];
+
+    let u_len = u_vec.0.hypot(u_vec.1);
+    let v_len = v_vec.0.hypot(v_vec.1);
+    let sub_v_span = symbol_height as f64 - 2.5;
+    if u_len <= f64::EPSILON || v_len <= f64::EPSILON || sub_v_span <= 0.0 {
+        return Vec::new();
+    }
+
+    // Project `tr_est_b - tr_est_a` into local `(u_vec, v_vec)` coordinates so the strip
+    // covers both estimates plus margin.
+    let det = u_vec.0 * v_vec.1 - u_vec.1 * v_vec.0;
+    let (bu, bv) = if det.abs() > f64::EPSILON {
+        let dx = tr_est_b.0 - tr_est_a.0;
+        let dy = tr_est_b.1 - tr_est_a.1;
+        ((dx * v_vec.1 - dy * v_vec.0) / det, (u_vec.0 * dy - u_vec.1 * dx) / det)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let u_pad = (symbol_width as f64 * 0.22).max(8.0);
+    let v_pad = 6.0;
+    let u_min = round_to_i32((bu.min(0.0) - u_pad) * 4.0);
+    let u_max = round_to_i32((bu.max(0.0) + u_pad) * 4.0);
+    let v_min = round_to_i32((bv.min(0.0) - v_pad) * 4.0);
+    let v_max = round_to_i32((bv.max(0.0) + v_pad) * 4.0);
+
+    let img_w = img.width() as f64;
+    let img_h = img.height() as f64;
+
+    let score_at = |cx: f64, cy: f64, local_v: (f64, f64)| -> f64 {
+        let mut b_hits = 0u32;
+        for &(du, dv) in &BLACK_CELLS {
+            let px = cx + du * u_vec.0 + dv * local_v.0;
+            let py = cy + du * u_vec.1 + dv * local_v.1;
+            if px < 0.0 || py < 0.0 || px >= img_w || py >= img_h {
+                return 0.0;
+            }
+            if img.get_pixel_byte(trunc_to_usize(px), trunc_to_usize(py)) != 0 {
+                b_hits += 1;
+            }
+        }
+        if b_hits < 4 {
+            return 0.0;
+        }
+        let mut w_hits = 0u32;
+        for &(du, dv) in &WHITE_CELLS {
+            let px = cx + du * u_vec.0 + dv * local_v.0;
+            let py = cy + du * u_vec.1 + dv * local_v.1;
+            if px >= 0.0
+                && py >= 0.0
+                && px < img_w
+                && py < img_h
+                && img.get_pixel_byte(trunc_to_usize(px), trunc_to_usize(py)) == 0
+            {
+                w_hits += 1;
+            }
+        }
+        if w_hits < 7 {
+            return 0.0;
+        }
+        (f64::from(b_hits) / 5.0 + f64::from(w_hits) / 10.0) * 0.5
+    };
+
+    let mut hits: Vec<(f64, f64, f64)> = Vec::new();
+    for iv in v_min..=v_max {
+        let dv = f64::from(iv) * 0.25;
+        for iu in u_min..=u_max {
+            let du = f64::from(iu) * 0.25;
+            let cx = tr_est_a.0 + du * u_vec.0 + dv * v_vec.0;
+            let cy = tr_est_a.1 + du * u_vec.1 + dv * v_vec.1;
+
+            // Derive exact right-edge `v` vector directly from candidate TR -> sub-finder S:
+            // S - TR = -2.5 * u + (H - 2.5) * v.
+            let local_v = (
+                (sub_center.0 - cx + 2.5 * u_vec.0) / sub_v_span,
+                (sub_center.1 - cy + 2.5 * u_vec.1) / sub_v_span,
+            );
+            let lv_len = local_v.0.hypot(local_v.1);
+            if lv_len < u_len * 0.35 || lv_len > u_len * 2.5 {
+                continue;
+            }
+
+            // Fast-fail on the corner module (-0.5, 0.5) being black
+            let c0x = cx - 0.5 * u_vec.0 + 0.5 * local_v.0;
+            let c0y = cy - 0.5 * u_vec.1 + 0.5 * local_v.1;
+            if !is_pixel_black(img, c0x, c0y) {
+                continue;
+            }
+
+            let s = score_at(cx, cy, local_v);
+            if s >= 0.85 {
+                hits.push((s, cx, cy));
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    // Non-maximum suppression with plateau-centroid refinement:
+    // Taking the centroid of equal-scoring neighbors around each peak snaps the
+    // corner dead-center onto the 3x3 bracket rather than the first scan edge.
+    let min_sep = (u_len + v_len) * 0.75;
+    let cluster_r = (u_len + v_len) * 0.45;
+    let mut selected: Vec<(f64, f64)> = Vec::with_capacity(12);
+    for &(peak_s, px, py) in &hits {
+        if selected.iter().any(|&(sx, sy)| (px - sx).hypot(py - sy) < min_sep) {
+            continue;
+        }
+        let mut sum_x = 0.0;
+        let mut sum_y = 0.0;
+        let mut cnt = 0.0;
+        for &(s, cx, cy) in &hits {
+            if s >= peak_s - 0.01 && (cx - px).hypot(cy - py) <= cluster_r {
+                sum_x += cx;
+                sum_y += cy;
+                cnt += 1.0;
+            }
+        }
+        let refined = if cnt > 0.0 { (sum_x / cnt, sum_y / cnt) } else { (px, py) };
+        selected.push(refined);
+        if selected.len() >= 12 {
+            break;
+        }
+    }
+    selected
+}
+
+/// Solve the unique homography mapping `p0 -> (0,0)`, `p1 -> (u1,0)`, `p3 -> (0,v3)`,
+/// and sub-finder center `sub -> (W - 2.5, H - 2.5)`, returning `[TL, TR, BR, BL]`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "closed-form 4-point homography solver takes 3 anchor points, their symbol spans, sub-finder center, and symbol size"
+)]
+fn corners_from_three_and_sub(
+    p0: (f64, f64),
+    p1: (f64, f64),
+    p3: (f64, f64),
+    u1: f64,
+    v3: f64,
+    sub: (f64, f64),
+    width: usize,
+    height: usize,
+) -> Option<[(f64, f64); 4]> {
+    let e1 = (p1.0 - p0.0, p1.1 - p0.1);
+    let e3 = (p3.0 - p0.0, p3.1 - p0.1);
+    let det = e1.0 * e3.1 - e1.1 * e3.0;
+    if det.abs() < f64::EPSILON || u1 <= 0.0 || v3 <= 0.0 {
+        return None;
+    }
+
+    let ds = (sub.0 - p0.0, sub.1 - p0.1);
+    let alpha = (ds.0 * e3.1 - ds.1 * e3.0) / det;
+    let beta = (e1.0 * ds.1 - e1.1 * ds.0) / det;
+
+    let width_f = width as f64;
+    let height_f = height as f64;
+    let u_r = (width_f - 2.5) / u1;
+    let v_r = (height_f - 2.5) / v3;
+    let denom = alpha + beta - 1.0;
+    if denom.abs() < 1e-6 || u_r <= 0.0 || v_r <= 0.0 {
+        return None;
+    }
+
+    let d_sub = (u_r + v_r - 1.0) / denom;
+    let d1 = (alpha / u_r) * d_sub;
+    let d3 = (beta / v_r) * d_sub;
+    if !(0.35..=2.8).contains(&d1) || !(0.35..=2.8).contains(&d3) {
+        return None;
+    }
+
+    let g = (d1 - 1.0) / u1;
+    let h = (d3 - 1.0) / v3;
+    let persp = Perspective([
+        (p1.0 * d1 - p0.0) / u1,
+        (p3.0 * d3 - p0.0) / v3,
+        p0.0,
+        (p1.1 * d1 - p0.1) / u1,
+        (p3.1 * d3 - p0.1) / v3,
+        p0.1,
+        g,
+        h,
+    ]);
+
+    if !is_valid_symbol_perspective(&persp, width_f, height_f) {
+        return None;
+    }
+
+    Some([
+        persp.map_f64(0.0, 0.0),
+        persp.map_f64(width_f, 0.0),
+        persp.map_f64(width_f, height_f),
+        persp.map_f64(0.0, height_f),
+    ])
+}
+
+/// Apply a 2D similarity transform (rotation + uniform scale) anchored at `TL`
+/// that moves `sub_est` onto `actual_sub`, correcting small finder angle drift on
+/// wide symbols while preserving relative perspective shape.
+fn corners_by_similarity_to_sub(
+    corners: &[(f64, f64); 4],
+    sub_est: (f64, f64),
+    actual_sub: (f64, f64),
+) -> Option<[(f64, f64); 4]> {
+    let tl = corners[0];
+    let ax = sub_est.0 - tl.0;
+    let ay = sub_est.1 - tl.1;
+    let bx = actual_sub.0 - tl.0;
+    let by = actual_sub.1 - tl.1;
+    let norm2 = ax * ax + ay * ay;
+    if norm2 < 1.0 {
+        return None;
+    }
+
+    // Complex division (bx + i*by) / (ax + i*ay) = (cos*s) + i*(sin*s)
+    let cs = (ax * bx + ay * by) / norm2;
+    let ss = (ax * by - ay * bx) / norm2;
+    let scale = cs.hypot(ss);
+    if !(0.4..=2.5).contains(&scale) {
+        return None;
+    }
+
+    Some(corners.map(|(x, y)| {
+        let dx = x - tl.0;
+        let dy = y - tl.1;
+        (tl.0 + cs * dx - ss * dy, tl.1 + ss * dx + cs * dy)
+    }))
+}
+
+fn is_valid_symbol_perspective(p: &Perspective, width_f: f64, height_f: f64) -> bool {
+    let corners = [(0.0, 0.0), (width_f, 0.0), (width_f, height_f), (0.0, height_f)];
+    corners.iter().all(|&(u, v)| {
+        let den = p.0[6] * u + p.0[7] * v + 1.0;
+        den.is_finite() && (0.25..=4.0).contains(&den)
+    })
+}
+
+// ============================================================================
+// STRUCTURAL FITNESS & CORNER-BASED PERSPECTIVE OPTIMIZATION
+// ============================================================================
+
+/// A fixed structural sample point `(u, v)` in symbol space with signed weight
+/// (`> 0` expects dark module, `< 0` expects light module).
+#[derive(Clone, Copy)]
+struct PatternCell {
+    u: f64,
+    v: f64,
+    weight: i32,
+}
+
+/// Precompute every known fixed structural module (main finder, separator, corner
+/// finders, 5x5 sub-finder, alignment patterns, timing patterns, and immediate
+/// corner quiet-zone guards) for an rMQR symbol of dimensions `width x height`.
+fn build_rmqr_fitness_pattern(width: usize, height: usize) -> Vec<PatternCell> {
+    let mut cells = Vec::with_capacity(2 * width + 180);
+    let align_cols = get_alignment_positions(width);
+
+    let push_cell = |cells: &mut Vec<PatternCell>, col: usize, row: usize, dark: bool, w: i32| {
+        cells.push(PatternCell {
+            u: col as f64 + 0.5,
+            v: row as f64 + 0.5,
+            weight: if dark { w } else { -w },
+        });
+    };
+
+    // 1. Main finder (7x7)
+    for r in 0..7.min(height) {
+        for c in 0..7.min(width) {
+            let dark = r == 0
+                || r == 6
+                || c == 0
+                || c == 6
+                || ((2..=4).contains(&r) && (2..=4).contains(&c));
+            push_cell(&mut cells, c, r, dark, 2);
+        }
+    }
+
+    // 2. Main finder separator
+    if width > 7 {
+        for r in 0..8.min(height) {
+            push_cell(&mut cells, 7, r, false, 2);
+        }
+    }
+    if height > 7 {
+        for c in 0..7.min(width) {
+            push_cell(&mut cells, c, 7, false, 2);
+        }
+    }
+
+    // 3. Top-right corner finder
+    if width >= 3 && height >= 3 {
+        push_cell(&mut cells, width - 3, 0, true, 2);
+        push_cell(&mut cells, width - 2, 0, true, 2);
+        push_cell(&mut cells, width - 1, 0, true, 2);
+        push_cell(&mut cells, width - 2, 1, false, 2);
+        push_cell(&mut cells, width - 1, 1, true, 2);
+        push_cell(&mut cells, width - 1, 2, true, 2);
+    }
+
+    // 4. Bottom-left corner finder (H > 7)
+    if height > 7 && width >= 3 {
+        push_cell(&mut cells, 0, height - 1, true, 2);
+        push_cell(&mut cells, 1, height - 1, true, 2);
+        push_cell(&mut cells, 2, height - 1, true, 2);
+        push_cell(&mut cells, 1, height - 2, false, 2);
+        if height >= 11 {
+            push_cell(&mut cells, 0, height - 3, true, 2);
+            push_cell(&mut cells, 0, height - 2, true, 2);
+        }
+    }
+
+    // 5. Sub-finder (5x5 at bottom-right)
+    if width >= 5 && height >= 5 {
+        for dr in 0..5 {
+            for dc in 0..5 {
+                let dark = dr == 0 || dr == 4 || dc == 0 || dc == 4 || (dr == 2 && dc == 2);
+                push_cell(&mut cells, width - 5 + dc, height - 5 + dr, dark, 2);
+            }
+        }
+    }
+
+    // 6. Alignment patterns (3x3 hollow squares) & vertical timing columns
+    for &cx in align_cols {
+        for &cy in &[1usize, height.saturating_sub(2)] {
+            for r in cy.saturating_sub(1)..=(cy + 1).min(height.saturating_sub(1)) {
+                for c in cx.saturating_sub(1)..=(cx + 1).min(width.saturating_sub(1)) {
+                    push_cell(&mut cells, c, r, r != cy || c != cx, 2);
+                }
+            }
+        }
+        for r in 3..height.saturating_sub(3) {
+            push_cell(&mut cells, cx, r, r.is_multiple_of(2), 1);
+        }
+    }
+
+    let is_in_align_footprint =
+        |col: usize| align_cols.iter().any(|&cx| col >= cx.saturating_sub(1) && col <= cx + 1);
+
+    // 7. Horizontal timing patterns (excluding alignment pattern footprints)
+    for c in 8..width.saturating_sub(3) {
+        if !is_in_align_footprint(c) {
+            push_cell(&mut cells, c, 0, c.is_multiple_of(2), 1);
+        }
+    }
+    let bot_start = if height == 7 { 8 } else { 3 };
+    for c in bot_start..width.saturating_sub(5) {
+        if !is_in_align_footprint(c) {
+            push_cell(&mut cells, c, height - 1, c.is_multiple_of(2), 1);
+        }
+    }
+
+    // 8. Outer vertical timing patterns
+    if height >= 13 {
+        for r in 8..height.saturating_sub(3) {
+            push_cell(&mut cells, 0, r, r.is_multiple_of(2), 1);
+        }
+    }
+    if height >= 9 {
+        for r in 3..height.saturating_sub(5) {
+            push_cell(&mut cells, width - 1, r, r.is_multiple_of(2), 1);
+        }
+    }
+
+    // 9. Immediate 1-module quiet-zone guards outside the 4 corners
+    let width_f = width as f64;
+    let height_f = height as f64;
+    for c in 0..7.min(width) {
+        cells.push(PatternCell { u: c as f64 + 0.5, v: -0.5, weight: -1 });
+    }
+    for r in 0..7.min(height) {
+        cells.push(PatternCell { u: -0.5, v: r as f64 + 0.5, weight: -1 });
+    }
+    for dc in 1..=3 {
+        cells.push(PatternCell { u: width_f - dc as f64 + 0.5, v: -0.5, weight: -1 });
+    }
+    for r in 0..3.min(height) {
+        cells.push(PatternCell { u: width_f + 0.5, v: r as f64 + 0.5, weight: -1 });
+    }
+    for dr in 1..=5 {
+        cells.push(PatternCell { u: width_f + 0.5, v: height_f - dr as f64 + 0.5, weight: -1 });
+    }
+    for dc in 1..=5 {
+        cells.push(PatternCell { u: width_f - dc as f64 + 0.5, v: height_f + 0.5, weight: -1 });
+    }
+    if height > 7 {
+        for dr in 1..=3 {
+            cells.push(PatternCell { u: -0.5, v: height_f - dr as f64 + 0.5, weight: -1 });
+        }
+        for c in 0..3.min(width) {
+            cells.push(PatternCell { u: c as f64 + 0.5, v: height_f + 0.5, weight: -1 });
+        }
+    }
+
+    cells
+}
+
+/// Evaluate how well a candidate `Perspective` aligns with all fixed rMQR structural cells.
+fn rmqr_fitness<S>(
+    img: &PreparedImage<S>,
+    perspective: &Perspective,
+    pattern: &[PatternCell],
+    multi_sample: bool,
+) -> i32
+where
+    S: ImageBuffer,
+{
+    const OFFSETS_5: [(f64, f64); 5] =
+        [(0.0, 0.0), (-0.28, 0.0), (0.28, 0.0), (0.0, -0.28), (0.0, 0.28)];
+    const OFFSETS_1: [(f64, f64); 1] = [(0.0, 0.0)];
+
+    let offsets: &[(f64, f64)] = if multi_sample { &OFFSETS_5 } else { &OFFSETS_1 };
+    let img_w = img.width() as f64;
+    let img_h = img.height() as f64;
+    let mut score = 0i32;
+
+    for cell in pattern {
+        let mut cell_sum = 0i32;
+        for &(du, dv) in offsets {
+            let (px, py) = perspective.map_f64(cell.u + du, cell.v + dv);
+            if px >= 0.0 && py >= 0.0 && px < img_w && py < img_h {
+                let dark = img.get_pixel_byte(trunc_to_usize(px), trunc_to_usize(py)) != 0;
+                cell_sum += if dark { 1 } else { -1 };
+            }
+        }
+        score += cell_sum * cell.weight;
+    }
+
+    score
+}
+
+/// Refine the 4 sub-pixel symbol corners `[TL, TR, BR, BL]` via coarse-to-fine
+/// coordinate descent with coupled edge moves to maximize structural fitness.
+///
+/// Optimizing corners directly (rather than raw homography matrix entries) allows
+/// perspective terms `(c[6], c[7])` to emerge freely even from a purely affine
+/// initialization, while coupled edge moves prevent stalling on shear/scale valleys.
+fn jiggle_rmqr_corners<S>(
+    img: &PreparedImage<S>,
+    mut corners: [(f64, f64); 4],
+    width: usize,
+    height: usize,
+    module_size: f64,
+    pattern: &[PatternCell],
+    multi_sample: bool,
+) -> [(f64, f64); 4]
+where
+    S: ImageBuffer,
+{
+    let width_f = width as f64;
+    let height_f = height as f64;
+    let Some(init_p) = Perspective::create_f64(&corners, width_f, height_f) else {
+        return corners;
+    };
+
+    let samples_per_cell = if multi_sample { 5 } else { 1 };
+    let max_possible: i32 = pattern.iter().map(|c| c.weight.abs() * samples_per_cell).sum();
+    let mut best_score = rmqr_fitness(img, &init_p, pattern, multi_sample);
+
+    crate::debug_log!(
+        "[rMQR Grid] Corner jiggle start: fitness={}/{} ({:.1}%)",
+        best_score,
+        max_possible,
+        if max_possible > 0 {
+            100.0 * f64::from(best_score) / f64::from(max_possible)
+        } else {
+            0.0
+        }
+    );
+
+    let already_tight = max_possible > 0 && f64::from(best_score) >= f64::from(max_possible) * 0.96;
+    let step_scales: &[f64] =
+        if already_tight { &[0.35, 0.18, 0.08] } else { &[1.6, 0.8, 0.4, 0.2, 0.1, 0.05] };
+
+    let try_trial =
+        |trial: [(f64, f64); 4], corners: &mut [(f64, f64); 4], best_score: &mut i32| {
+            if let Some(p) = Perspective::create_f64(&trial, width_f, height_f)
+                && is_valid_symbol_perspective(&p, width_f, height_f)
+            {
+                let score = rmqr_fitness(img, &p, pattern, multi_sample);
+                if score > *best_score {
+                    *best_score = score;
+                    *corners = trial;
+                }
+            }
+        };
+
+    for &scale in step_scales {
+        let step = (module_size * scale).max(0.25);
+
+        // Coupled edge moves first: right-edge shift, right-edge perspective squeeze/expand,
+        // bottom-edge shift, top-edge shift.
+        for sign in [-1.0, 1.0] {
+            let d = sign * step;
+
+            // Translate right edge (TR + BR) in X and Y
+            let mut t = corners;
+            t[1].0 += d;
+            t[2].0 += d;
+            try_trial(t, &mut corners, &mut best_score);
+
+            let mut t = corners;
+            t[1].1 += d;
+            t[2].1 += d;
+            try_trial(t, &mut corners, &mut best_score);
+
+            // Perspective foreshortening of right edge height (TR vs BR)
+            let mut t = corners;
+            t[1].1 += d;
+            t[2].1 -= d;
+            try_trial(t, &mut corners, &mut best_score);
+
+            let mut t = corners;
+            t[1].0 += d;
+            t[2].0 -= d;
+            try_trial(t, &mut corners, &mut best_score);
+
+            // Translate bottom edge (BL + BR) in X and Y
+            let mut t = corners;
+            t[2].0 += d;
+            t[3].0 += d;
+            try_trial(t, &mut corners, &mut best_score);
+
+            let mut t = corners;
+            t[2].1 += d;
+            t[3].1 += d;
+            try_trial(t, &mut corners, &mut best_score);
+        }
+
+        // Individual corner (x, y) adjustments
+        for corner_idx in 0..4 {
+            for sign in [-1.0, 1.0] {
+                let d = sign * step;
+
+                let mut t = corners;
+                if let Some(c) = t.get_mut(corner_idx) {
+                    c.0 += d;
+                }
+                try_trial(t, &mut corners, &mut best_score);
+
+                let mut t = corners;
+                if let Some(c) = t.get_mut(corner_idx) {
+                    c.1 += d;
+                }
+                try_trial(t, &mut corners, &mut best_score);
+            }
+        }
+    }
+
+    crate::debug_log!(
+        "[rMQR Grid] Corner jiggle end: fitness={}/{} ({:.1}%)",
+        best_score,
+        max_possible,
+        if max_possible > 0 {
+            100.0 * f64::from(best_score) / f64::from(max_possible)
+        } else {
+            0.0
+        }
+    );
+
+    corners
 }
 
 #[inline]
@@ -541,32 +1332,6 @@ fn round_to_i32(v: f64) -> i32 {
 )]
 fn trunc_to_usize(v: f64) -> usize {
     v.max(0.0) as usize
-}
-
-fn find_black_centroid<S>(img: &PreparedImage<S>, x: f64, y: f64, module_size: f64) -> (f64, f64)
-where
-    S: ImageBuffer,
-{
-    let r = module_size * 0.5;
-    let sx_min = trunc_to_usize((x - r).floor());
-    let sx_max = trunc_to_usize((x + r).ceil());
-    let sy_min = trunc_to_usize((y - r).floor());
-    let sy_max = trunc_to_usize((y + r).ceil());
-
-    let mut tx = 0.0;
-    let mut ty = 0.0;
-    let mut tm = 0.0;
-
-    for py in sy_min..=sy_max {
-        for px in sx_min..=sx_max {
-            if px < img.width() && py < img.height() && img.get_pixel_byte(px, py) > 0 {
-                tx += px as f64;
-                ty += py as f64;
-                tm += 1.0;
-            }
-        }
-    }
-    if tm > 0.0 { (tx / tm + 0.5, ty / tm + 0.5) } else { (x, y) }
 }
 
 #[inline(always)]
@@ -716,18 +1481,9 @@ impl<S> RmqrRefGridImage<'_, S>
 where
     S: ImageBuffer,
 {
-    /// Get image pixel coordinates for a grid cell (for debug output)
+    /// Get image pixel coordinates for a grid cell center via the full perspective transform.
     pub fn get_pixel_coords(&self, row: usize, col: usize) -> (f64, f64) {
-        // Find the band for this column
-        let band = self.grid.bands.iter().find(|b| col >= b.col_start && col < b.col_end);
-
-        if let Some(b) = band {
-            // Use piecewise affine transform
-            b.map(col as f64 + 0.5, row as f64 + 0.5)
-        } else {
-            // Fallback to global perspective
-            self.grid.perspective.map_f64(col as f64 + 0.5, row as f64 + 0.5)
-        }
+        self.grid.perspective.map_f64(col as f64 + 0.5, row as f64 + 0.5)
     }
 }
 
@@ -743,9 +1499,11 @@ where
     }
 
     fn bit(&self, row: usize, col: usize) -> bool {
-        let (px, py) = self.get_pixel_coords(row, col);
+        if self.grid.module_size < MIN_MODULE_SIZE_FOR_SIMPLE_SAMPLE {
+            return self.sample_module_enhanced(row, col);
+        }
 
-        // Check bounds
+        let (px, py) = self.get_pixel_coords(row, col);
         if px < 0.0 || py < 0.0 {
             return false;
         }
@@ -755,13 +1513,7 @@ where
             return false;
         }
 
-        // Use enhanced sampling for small modules
-        if self.grid.module_size < MIN_MODULE_SIZE_FOR_SIMPLE_SAMPLE {
-            self.sample_module_enhanced(px, py)
-        } else {
-            // Simple single-pixel sample for large modules
-            self.img.get_pixel_byte(x, y) != 0
-        }
+        self.img.get_pixel_byte(x, y) != 0
     }
 
     fn get_pixel_coords(&self, row: usize, col: usize) -> Option<(f64, f64)> {
@@ -773,29 +1525,32 @@ impl<S> RmqrRefGridImage<'_, S>
 where
     S: ImageBuffer,
 {
-    /// Enhanced module sampling: sample a small disk/cross and use majority vote
-    fn sample_module_enhanced(&self, center_x: f64, center_y: f64) -> bool {
-        let radius = (self.grid.module_size * SAMPLE_DISK_RADIUS).max(0.5);
+    /// Enhanced module sampling: majority vote over a 5-point cross in symbol space,
+    /// staying inside the module interior under arbitrary rotation, shear, and perspective.
+    fn sample_module_enhanced(&self, row: usize, col: usize) -> bool {
+        const OFFSETS: [(f64, f64); 5] = [
+            (0.0, 0.0),
+            (-SAMPLE_SYMBOL_OFFSET, 0.0),
+            (SAMPLE_SYMBOL_OFFSET, 0.0),
+            (0.0, -SAMPLE_SYMBOL_OFFSET),
+            (0.0, SAMPLE_SYMBOL_OFFSET),
+        ];
+
+        let u0 = col as f64 + 0.5;
+        let v0 = row as f64 + 0.5;
+        let img_w = self.img.width();
+        let img_h = self.img.height();
         let mut total_count = 0usize;
         let mut black_count = 0usize;
 
-        // Sample center
-        let cx = trunc_to_usize(center_x);
-        let cy = trunc_to_usize(center_y);
-        if cx < self.img.width() && cy < self.img.height() {
-            total_count += 1;
-            if self.img.get_pixel_byte(cx, cy) != 0 {
-                black_count += 1;
+        for (du, dv) in OFFSETS {
+            let (px, py) = self.grid.perspective.map_f64(u0 + du, v0 + dv);
+            if px < 0.0 || py < 0.0 {
+                continue;
             }
-        }
-
-        // Sample cross pattern around center
-        let offsets = [(radius, 0.0), (-radius, 0.0), (0.0, radius), (0.0, -radius)];
-
-        for (dx, dy) in offsets {
-            let sx = trunc_to_usize(center_x + dx);
-            let sy = trunc_to_usize(center_y + dy);
-            if sx < self.img.width() && sy < self.img.height() {
+            let sx = trunc_to_usize(px);
+            let sy = trunc_to_usize(py);
+            if sx < img_w && sy < img_h {
                 total_count += 1;
                 if self.img.get_pixel_byte(sx, sy) != 0 {
                     black_count += 1;
@@ -807,7 +1562,6 @@ where
             return false;
         }
 
-        // Return true if majority are black
         black_count > total_count / 2
     }
 }
