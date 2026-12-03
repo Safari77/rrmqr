@@ -8,3 +8,4 @@
 .idea
 /Cargo.lock
 /tmp/
+/tests/__pycache__/

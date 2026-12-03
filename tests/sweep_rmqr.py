@@ -55,6 +55,146 @@ def infer_ecc_level(input_path: str) -> str | None:
     return None
 
 
+def add_quiet_zone_clutter(
+    padded: np.ndarray,
+    margin_px: int,
+    rng: np.random.Generator,
+    gap_px: int = 8,
+) -> np.ndarray:
+    """Place dense text, borders, and fake 1:1:3:1:1 distractors outside the quiet zone."""
+    out = padded.copy()
+    h, w = out.shape[:2]
+    x0, y0 = margin_px - gap_px, margin_px - gap_px
+    x1, y1 = w - margin_px + gap_px, h - margin_px + gap_px
+
+    # Box frame hugging the quiet zone boundary.
+    cv2.rectangle(out, (x0, y0), (x1, y1), color=30, thickness=3)
+
+    # Dense printed label text directly above and below.
+    cv2.putText(
+        out,
+        "LOT 2026-12-03 SN:9948102A",
+        (max(4, x0), max(18, y0 - 8)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        25,
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        out,
+        "EXP 2029-05 ISO/IEC 23941",
+        (max(4, x0), min(h - 6, y1 + 24)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        25,
+        2,
+        cv2.LINE_AA,
+    )
+
+    # Vertical 1D-barcode-like bars along left/right margins to trigger false finder hits.
+    for x in range(4, max(5, x0 - 6), 5):
+        if rng.random() > 0.4:
+            cv2.line(
+                out, (x, y0), (x, y1), color=25, thickness=int(rng.integers(1, 4))
+            )
+    return out
+
+
+def apply_wrinkle_warp(
+    img: np.ndarray,
+    amplitude_px: float = 6.0,
+    wavelength_px: float = 90.0,
+    phase: float = 0.0,
+) -> np.ndarray:
+    """Simulate a creased or wavy label surface (non-homographic, non-cylindrical)."""
+    if amplitude_px == 0.0 or wavelength_px <= 0.0:
+        return img.copy()
+    h, w = img.shape[:2]
+    yy, xx = np.indices((h, w), dtype=np.float32)
+    wave = amplitude_px * np.sin(
+        2.0 * np.pi * (xx * 0.8 + yy * 0.6) / wavelength_px + phase
+    )
+    map_x = (xx + wave * 0.4).astype(np.float32)
+    map_y = (yy + wave).astype(np.float32)
+    return cv2.remap(
+        img,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=140,
+    )
+
+
+def apply_hard_cast_shadow(
+    img: np.ndarray,
+    rng: np.random.Generator,
+    darkness: float = 0.30,
+    edge_softness_px: float = 4.0,
+) -> np.ndarray:
+    """Drop a sharp-edged shadow across part of the symbol to break local binarizers."""
+    h, w = img.shape[:2]
+    yy, xx = np.indices((h, w), dtype=np.float32)
+    angle = rng.uniform(0.0, 2.0 * np.pi)
+    cx = w * rng.uniform(0.3, 0.7)
+    cy = h * rng.uniform(0.3, 0.7)
+    signed_dist = (xx - cx) * np.cos(angle) + (yy - cy) * np.sin(angle)
+    mask = 1.0 / (1.0 + np.exp(-signed_dist / max(edge_softness_px, 0.5)))
+    gain = darkness + (1.0 - darkness) * mask
+    return np.clip(img.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+
+
+def apply_directional_motion_blur(
+    img: np.ndarray, length_px: int = 11, angle_deg: float = 15.0
+) -> np.ndarray:
+    """Simulate hand shake or conveyor motion blur along an arbitrary angle."""
+    if length_px <= 1:
+        return img.copy()
+    k = np.zeros((length_px, length_px), dtype=np.float32)
+    k[length_px // 2, :] = 1.0
+    rot = cv2.getRotationMatrix2D((length_px / 2.0, length_px / 2.0), angle_deg, 1.0)
+    k = cv2.warpAffine(k, rot, (length_px, length_px))
+    s = float(k.sum())
+    if s > 0:
+        k /= s
+    return cv2.filter2D(img, -1, k)
+
+
+def apply_thermal_defects_and_scratches(
+    img: np.ndarray,
+    rng: np.random.Generator,
+    n_scratches: int = 3,
+    dead_streak: bool = True,
+) -> np.ndarray:
+    """Simulate dead thermal printhead streaks (white lines) and surface scratches."""
+    out = img.copy()
+    h, w = out.shape[:2]
+    # Dead printhead column (white void streak).
+    if dead_streak and w >= 5:
+        dead_x = int(rng.integers(w // 5, max(w // 5 + 1, 4 * w // 5)))
+        cv2.line(out, (dead_x, 0), (dead_x, h - 1), color=225, thickness=2)
+    # Random diagonal scuffs/scratches.
+    for _ in range(max(0, n_scratches)):
+        p1 = (int(rng.integers(0, w)), int(rng.integers(0, h)))
+        p2 = (int(rng.integers(0, w)), int(rng.integers(0, h)))
+        val = int(rng.choice([30, 230]))
+        cv2.line(out, p1, p2, color=val, thickness=int(rng.integers(1, 3)))
+    return out
+
+
+def apply_low_contrast_or_invert(
+    img: np.ndarray, contrast: float = 0.25, invert: bool = False
+) -> np.ndarray:
+    """Compress dynamic range (simulating faded/laser-etched DPM) or invert polarity."""
+    f = img.astype(np.float32)
+    if invert:
+        f = 255.0 - f
+    mid = 128.0
+    f = mid + (f - mid) * contrast
+    return np.clip(f, 0, 255).astype(np.uint8)
+
+
 def simulate_print_and_paper(
     gray: np.ndarray,
     rng: np.random.Generator,
@@ -62,8 +202,10 @@ def simulate_print_and_paper(
     ink_level: int = 35,
     paper_level: int = 225,
     margin_px: int = 80,
+    clutter: bool = False,
+    clutter_gap_px: int = 8,
 ) -> np.ndarray:
-    """Apply ink gain, non-ideal ink/paper reflectance, padding, and fiber grain."""
+    """Apply ink gain, padding, optional quiet-zone clutter, reflectance, and fiber grain."""
     if ink_bleed_px > 0:
         k = cv2.getStructuringElement(
             cv2.MORPH_ELLIPSE, (2 * ink_bleed_px + 1, 2 * ink_bleed_px + 1)
@@ -83,6 +225,11 @@ def simulate_print_and_paper(
         cv2.BORDER_CONSTANT,
         value=255,
     )
+
+    if clutter:
+        padded = add_quiet_zone_clutter(
+            padded, margin_px=margin_px, rng=rng, gap_px=clutter_gap_px
+        )
 
     norm = padded.astype(np.float32) / 255.0
     printed = ink_level + norm * (paper_level - ink_level)
@@ -203,8 +350,14 @@ def apply_lighting_and_optics(
     downscale: float,
     glare_strength: float = 45.0,
     noise_sigma: float = 5.0,
+    shadow_darkness: float = 1.0,
+    shadow_softness: float = 4.0,
+    motion_blur_px: int = 0,
+    motion_blur_angle: float = 15.0,
+    contrast: float = 1.0,
+    invert: bool = False,
 ) -> np.ndarray:
-    """Apply lighting gradient, specular glare, Gaussian blur, downscale, and noise."""
+    """Apply lighting, shadow, glare, blur/motion blur, downscale, contrast/invert, and noise."""
     h, w = img.shape[:2]
     yy, xx = np.indices((h, w), dtype=np.float32)
 
@@ -222,6 +375,19 @@ def apply_lighting_and_optics(
 
     out = np.clip(lit, 0, 255).astype(np.uint8)
 
+    if 0.0 <= shadow_darkness < 1.0:
+        out = apply_hard_cast_shadow(
+            out,
+            rng=rng,
+            darkness=shadow_darkness,
+            edge_softness_px=shadow_softness,
+        )
+
+    if motion_blur_px > 1:
+        out = apply_directional_motion_blur(
+            out, length_px=motion_blur_px, angle_deg=motion_blur_angle
+        )
+
     if blur_sigma > 0.0:
         out = cv2.GaussianBlur(out, (0, 0), sigmaX=blur_sigma)
 
@@ -229,6 +395,9 @@ def apply_lighting_and_optics(
         out_w = max(1, int(round(w * downscale)))
         out_h = max(1, int(round(h * downscale)))
         out = cv2.resize(out, (out_w, out_h), interpolation=cv2.INTER_AREA)
+
+    if contrast != 1.0 or invert:
+        out = apply_low_contrast_or_invert(out, contrast=contrast, invert=invert)
 
     if noise_sigma > 0.0:
         noise = rng.normal(0.0, noise_sigma, out.shape).astype(np.float32)
@@ -246,8 +415,11 @@ def project_points(
     radius_ratio: float,
     focal_ratio: float,
     homography: np.ndarray,
+    wrinkle_amplitude: float = 0.0,
+    wrinkle_wavelength: float = 90.0,
+    wrinkle_phase: float = 0.0,
 ) -> tuple[np.ndarray, bool, bool]:
-    """Forward-project input pixel-center coordinates through pad -> cylinder -> tilt -> resize."""
+    """Forward-project input pixel-center coordinates through pad -> cylinder -> tilt -> wrinkle -> resize."""
     h, w = padded_shape
     tilt_h, tilt_w = tilted_shape
     out_h, out_w = out_shape
@@ -275,6 +447,21 @@ def project_points(
     ones = np.ones((pts.shape[0], 1), dtype=np.float64)
     proj = np.concatenate([pts, ones], axis=1) @ homography.T
     pts = proj[:, :2] / proj[:, 2:3]
+
+    # 3b. Forward wrinkle warp (exact inverse of apply_wrinkle_warp's cv2.remap).
+    if wrinkle_amplitude != 0.0 and wrinkle_wavelength > 0.0:
+        k = 2.0 * math.pi / wrinkle_wavelength
+        s_src = 0.8 * pts[:, 0] + 0.6 * pts[:, 1]
+        s = s_src.copy()
+        for _ in range(8):
+            g = s + 0.92 * wrinkle_amplitude * np.sin(k * s + wrinkle_phase) - s_src
+            gp = np.maximum(
+                0.1, 1.0 + 0.92 * wrinkle_amplitude * k * np.cos(k * s + wrinkle_phase)
+            )
+            s = s - g / gp
+        wave = wrinkle_amplitude * np.sin(k * s + wrinkle_phase)
+        pts[:, 0] = pts[:, 0] - 0.4 * wave
+        pts[:, 1] = pts[:, 1] - wave
 
     # 4. OpenCV resize pixel-center scaling.
     sx = out_w / float(tilt_w)
@@ -382,6 +569,81 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--ink-bleed-px", type=int, default=1, help="Ink gain kernel radius in px"
     )
     parser.add_argument(
+        "--clutter",
+        action="store_true",
+        help="Add border frame, label text, and 1D-barcode distractors outside the quiet zone",
+    )
+    parser.add_argument(
+        "--clutter-gap-px",
+        type=int,
+        default=8,
+        help="Gap in px outside the padded image border for quiet-zone clutter (default: 8)",
+    )
+    parser.add_argument(
+        "--wrinkle-amplitude",
+        type=float,
+        default=0.0,
+        help="Non-homographic sinusoidal wrinkle amplitude in px (0 disables; e.g. 6.0)",
+    )
+    parser.add_argument(
+        "--wrinkle-wavelength",
+        type=float,
+        default=90.0,
+        help="Sinusoidal wrinkle wavelength in px (default: 90.0)",
+    )
+    parser.add_argument(
+        "--wrinkle-phase",
+        type=float,
+        default=None,
+        help="Fixed wrinkle phase in radians (default: randomized per sample)",
+    )
+    parser.add_argument(
+        "--shadow-darkness",
+        type=float,
+        default=1.0,
+        help="Hard cast shadow gain in [0, 1); 1.0 disables (e.g. 0.30)",
+    )
+    parser.add_argument(
+        "--shadow-softness",
+        type=float,
+        default=4.0,
+        help="Hard cast shadow edge softness in px (default: 4.0)",
+    )
+    parser.add_argument(
+        "--motion-blur-px",
+        type=int,
+        default=0,
+        help="Directional motion blur kernel length in px (<=1 disables; e.g. 11)",
+    )
+    parser.add_argument(
+        "--motion-blur-angle",
+        type=float,
+        default=None,
+        help="Directional motion blur angle in degrees (default: randomized per sample)",
+    )
+    parser.add_argument(
+        "--thermal-defects",
+        action="store_true",
+        help="Add a dead thermal printhead white streak and surface scratches",
+    )
+    parser.add_argument(
+        "--scratches",
+        type=int,
+        default=None,
+        help="Number of random surface scratches (defaults to 3 with --thermal-defects, 0 otherwise)",
+    )
+    parser.add_argument(
+        "--contrast",
+        type=float,
+        default=1.0,
+        help="Dynamic range contrast multiplier in (0, 1]; 1.0 disables (e.g. 0.25)",
+    )
+    parser.add_argument(
+        "--invert",
+        action="store_true",
+        help="Invert image polarity (light modules on dark background)",
+    )
+    parser.add_argument(
         "--max-samples", type=int, default=0, help="Optional cap via random subset"
     )
     parser.add_argument("--seed", type=int, default=42, help="Master RNG seed")
@@ -456,6 +718,8 @@ def main() -> int:
             rng=sample_rng,
             ink_bleed_px=args.ink_bleed_px,
             margin_px=args.margin_px,
+            clutter=args.clutter,
+            clutter_gap_px=args.clutter_gap_px,
         )
         padded_shape = printed.shape[:2]
 
@@ -465,13 +729,56 @@ def main() -> int:
         tilted, homography = apply_perspective_tilt(
             curved, yaw_deg=yaw, pitch_deg=pitch, roll_deg=roll
         )
+
+        wrinkle_phase = 0.0
+        distorted = tilted
+        if args.wrinkle_amplitude != 0.0:
+            wrinkle_phase = (
+                float(args.wrinkle_phase)
+                if args.wrinkle_phase is not None
+                else float(sample_rng.uniform(0.0, 2.0 * math.pi))
+            )
+            distorted = apply_wrinkle_warp(
+                distorted,
+                amplitude_px=args.wrinkle_amplitude,
+                wavelength_px=args.wrinkle_wavelength,
+                phase=wrinkle_phase,
+            )
+
+        n_scratches = (
+            args.scratches
+            if args.scratches is not None
+            else (3 if args.thermal_defects else 0)
+        )
+        if args.thermal_defects or n_scratches > 0:
+            distorted = apply_thermal_defects_and_scratches(
+                distorted,
+                rng=sample_rng,
+                n_scratches=n_scratches,
+                dead_streak=args.thermal_defects,
+            )
+
+        motion_blur_angle = 0.0
+        if args.motion_blur_px > 1:
+            motion_blur_angle = (
+                float(args.motion_blur_angle)
+                if args.motion_blur_angle is not None
+                else float(sample_rng.uniform(0.0, 180.0))
+            )
+
         final_img = apply_lighting_and_optics(
-            tilted,
+            distorted,
             rng=sample_rng,
             blur_sigma=blur_sigma,
             downscale=args.downscale,
             glare_strength=args.glare,
             noise_sigma=args.noise,
+            shadow_darkness=args.shadow_darkness,
+            shadow_softness=args.shadow_softness,
+            motion_blur_px=args.motion_blur_px,
+            motion_blur_angle=motion_blur_angle,
+            contrast=args.contrast,
+            invert=args.invert,
         )
 
         # Project corners and curved top/bottom polylines identically.
@@ -485,6 +792,9 @@ def main() -> int:
             radius_ratio=radius_ratio,
             focal_ratio=focal_ratio,
             homography=homography,
+            wrinkle_amplitude=args.wrinkle_amplitude,
+            wrinkle_wavelength=args.wrinkle_wavelength,
+            wrinkle_phase=wrinkle_phase,
         )
         n_edge = len(edge_xs)
         dst_corners = all_dst[:4]
@@ -509,6 +819,37 @@ def main() -> int:
                     enc_ov.tobytes(),
                 )
 
+        sample_params: dict[str, object] = {
+            "radius_ratio": radius_ratio,
+            "yaw_deg": yaw,
+            "pitch_deg": pitch,
+            "roll_deg": roll,
+            "blur_sigma": blur_sigma,
+            "jpeg_quality": int(quality),
+            "downscale": args.downscale,
+            "ink_bleed_px": args.ink_bleed_px,
+        }
+        if args.clutter:
+            sample_params["clutter"] = True
+            sample_params["clutter_gap_px"] = args.clutter_gap_px
+        if args.wrinkle_amplitude != 0.0:
+            sample_params["wrinkle_amplitude_px"] = args.wrinkle_amplitude
+            sample_params["wrinkle_wavelength_px"] = args.wrinkle_wavelength
+            sample_params["wrinkle_phase_rad"] = round(wrinkle_phase, 4)
+        if 0.0 <= args.shadow_darkness < 1.0:
+            sample_params["shadow_darkness"] = args.shadow_darkness
+            sample_params["shadow_softness_px"] = args.shadow_softness
+        if args.motion_blur_px > 1:
+            sample_params["motion_blur_px"] = args.motion_blur_px
+            sample_params["motion_blur_angle_deg"] = round(motion_blur_angle, 2)
+        if args.thermal_defects or n_scratches > 0:
+            sample_params["thermal_defects"] = bool(args.thermal_defects)
+            sample_params["scratches"] = n_scratches
+        if args.contrast != 1.0:
+            sample_params["contrast"] = args.contrast
+        if args.invert:
+            sample_params["invert"] = True
+
         records.append(
             {
                 "id": idx,
@@ -517,16 +858,7 @@ def main() -> int:
                 "height": int(final_img.shape[0]),
                 "in_bounds": in_bounds,
                 "visible_on_cylinder": vis_cyl,
-                "params": {
-                    "radius_ratio": radius_ratio,
-                    "yaw_deg": yaw,
-                    "pitch_deg": pitch,
-                    "roll_deg": roll,
-                    "blur_sigma": blur_sigma,
-                    "jpeg_quality": int(quality),
-                    "downscale": args.downscale,
-                    "ink_bleed_px": args.ink_bleed_px,
-                },
+                "params": sample_params,
                 "corners": [
                     [round(float(x), 3), round(float(y), 3)] for x, y in dst_corners
                 ],

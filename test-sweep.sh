@@ -23,10 +23,11 @@ Defaults to ${DEFAULT_INPUT}. The sibling .txt file (if present) is passed
 to rqrtest via --expected-file to verify the decoded payload.
 
 Environment variables:
-  TESTBIN        Override path to rqrtest binary (default: builds release example)
-  OUT_DIR        Output directory (default: tmp/suite)
-  QUIET_ZONE_PX  Quiet-zone width in px (default: 60)
-  MAX_SAMPLES    Max sweep samples per input (default: 200)
+  TESTBIN          Override path to rqrtest binary (default: builds release example)
+  OUT_DIR          Output directory (default: tmp/suite)
+  QUIET_ZONE_PX    Quiet-zone width in px (default: 60)
+  MAX_SAMPLES      Max sweep samples per input (default: 200)
+  SWEEP_EXTRA_ARGS Extra flags passed to tests/sweep_rmqr.py (e.g. "--clutter --shadow-darkness 0.30")
 EOF
 }
 
@@ -105,6 +106,11 @@ for input_png in "${INPUT_FILES[@]}"; do
 
     rm -rf "${suite_dir}"
 
+    sweep_extra_args=()
+    if [[ -n "${SWEEP_EXTRA_ARGS:-}" ]]; then
+        read -r -a sweep_extra_args <<< "${SWEEP_EXTRA_ARGS}"
+    fi
+
     python3 tests/sweep_rmqr.py \
         --quiet-zone-px "${QUIET_ZONE_PX}" \
         --radii 0,1.5,0.9,0.65 \
@@ -116,6 +122,7 @@ for input_png in "${INPUT_FILES[@]}"; do
         --noise 10 \
         --glare 40 \
         --max-samples "${MAX_SAMPLES}" \
+        "${sweep_extra_args[@]}" \
         "${input_png}" \
         "${suite_dir}"
 
