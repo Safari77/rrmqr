@@ -146,13 +146,6 @@ impl RmqrGridLocation {
         let init_persp = damped_finder_perspective(&finder_outer, region.width, region.height)
             .or_else(|| Perspective::create(&region.corners, width_f, height_f))?;
 
-        let init_corners = [
-            init_persp.map_f64(0.0, 0.0),
-            init_persp.map_f64(width_f, 0.0),
-            init_persp.map_f64(width_f, height_f),
-            init_persp.map_f64(0.0, height_f),
-        ];
-
         // Estimate finder module size from the 7x7 outer edges
         let finder_ux = (finder_outer[1].0 - finder_outer[0].0) / 7.0;
         let finder_uy = (finder_outer[1].1 - finder_outer[0].1) / 7.0;
@@ -162,6 +155,66 @@ impl RmqrGridLocation {
         if module_size_est <= f64::EPSILON {
             return None;
         }
+
+        // STEP 2: Predict sub-finder center and local Jacobian basis at (W - 2.5, H - 2.5).
+        let sub_u = width_f - 2.5;
+        let sub_v = height_f - 2.5;
+        let affine_sub = (
+            finder_outer[0].0 + sub_u * finder_ux + sub_v * finder_vx,
+            finder_outer[0].1 + sub_u * finder_uy + sub_v * finder_vy,
+        );
+        let affine_corners = [
+            finder_outer[0],
+            (finder_outer[0].0 + width_f * finder_ux, finder_outer[0].1 + width_f * finder_uy),
+            (
+                finder_outer[0].0 + width_f * finder_ux + height_f * finder_vx,
+                finder_outer[0].1 + width_f * finder_uy + height_f * finder_vy,
+            ),
+            (finder_outer[0].0 + height_f * finder_vx, finder_outer[0].1 + height_f * finder_vy),
+        ];
+
+        let (mut sub_est_x, mut sub_est_y) = init_persp.map_f64(sub_u, sub_v);
+        let sub_pu = init_persp.map_f64(sub_u + 1.0, sub_v);
+        let sub_pv = init_persp.map_f64(sub_u, sub_v + 1.0);
+        let mut sub_ux = sub_pu.0 - sub_est_x;
+        let mut sub_uy = sub_pu.1 - sub_est_y;
+        let mut sub_vx = sub_pv.0 - sub_est_x;
+        let mut sub_vy = sub_pv.1 - sub_est_y;
+
+        // Guard against projective blow-up (e.g. noisy negative `g` on a scratched 7x7 finder
+        // throwing `sub_est` outside the image or inflating the local Jacobian > 1.8x): fall
+        // back to the region's verified sub-finder hint (when in bounds) or the affine estimate.
+        let img_w_f = img.width() as f64;
+        let img_h_f = img.height() as f64;
+        let sub_local_ms = (sub_ux.hypot(sub_uy) + sub_vx.hypot(sub_vy)) * 0.5;
+        let persp_blown_up = sub_est_x < 0.0
+            || sub_est_y < 0.0
+            || sub_est_x >= img_w_f
+            || sub_est_y >= img_h_f
+            || sub_local_ms > module_size_est * 1.8;
+
+        let init_corners = if persp_blown_up {
+            let hint_sub = region.sub_finder.as_ref().and_then(|sf| {
+                let sx = f64::from(sf.center.x);
+                let sy = f64::from(sf.center.y);
+                (sx >= 0.0 && sy >= 0.0 && sx < img_w_f && sy < img_h_f).then_some((sx, sy))
+            });
+            let fallback_sub = hint_sub.unwrap_or(affine_sub);
+            sub_est_x = fallback_sub.0;
+            sub_est_y = fallback_sub.1;
+            sub_ux = finder_ux;
+            sub_uy = finder_uy;
+            sub_vx = finder_vx;
+            sub_vy = finder_vy;
+            affine_corners
+        } else {
+            [
+                init_persp.map_f64(0.0, 0.0),
+                init_persp.map_f64(width_f, 0.0),
+                init_persp.map_f64(width_f, height_f),
+                init_persp.map_f64(0.0, height_f),
+            ]
+        };
 
         crate::debug_log!("[rMQR Grid] Module size estimate from finder: {:.2}px", module_size_est);
         crate::debug_log!(
@@ -174,24 +227,6 @@ impl RmqrGridLocation {
             init_corners[2].1,
             init_corners[3].0,
             init_corners[3].1
-        );
-
-        // STEP 2: Predict sub-finder center and local Jacobian basis at (W - 2.5, H - 2.5).
-        let sub_u = width_f - 2.5;
-        let sub_v = height_f - 2.5;
-        let (sub_est_x, sub_est_y) = init_persp.map_f64(sub_u, sub_v);
-        let sub_pu = init_persp.map_f64(sub_u + 1.0, sub_v);
-        let sub_pv = init_persp.map_f64(sub_u, sub_v + 1.0);
-        let sub_ux = sub_pu.0 - sub_est_x;
-        let sub_uy = sub_pu.1 - sub_est_y;
-        let sub_vx = sub_pv.0 - sub_est_x;
-        let sub_vy = sub_pv.1 - sub_est_y;
-
-        // Also compute affine sub-finder prediction so the search window bridges both
-        // projective and affine hypotheses under heavy perspective or small finders.
-        let affine_sub = (
-            finder_outer[0].0 + sub_u * finder_ux + sub_v * finder_vx,
-            finder_outer[0].1 + sub_u * finder_uy + sub_v * finder_vy,
         );
 
         crate::debug_log!(
@@ -941,7 +976,7 @@ where
 /// stays inside each module's interior even under severe rotation, shear, or perspective.
 /// Quiet-zone checks cover the immediate 1-module L-border (`col == 3` / `row == 3`),
 /// avoiding dark backgrounds beyond tight 2-module quiet zones.
-fn score_sub_finder_fast<S>(
+pub(crate) fn score_sub_finder_fast<S>(
     img: &PreparedImage<S>,
     cx: f64,
     cy: f64,
@@ -1029,7 +1064,7 @@ where
 /// Because the center dot (`[-0.5, 0.5]^2`) is surrounded by a full 1-module white
 /// ring up to `±1.5`, the `±0.85` parallelogram isolates the center dot without
 /// touching the outer black ring under arbitrary rotation, shear, or perspective.
-fn find_black_centroid_oriented<S>(
+pub(crate) fn find_black_centroid_oriented<S>(
     img: &PreparedImage<S>,
     cx: f64,
     cy: f64,
@@ -1602,7 +1637,27 @@ where
     for &scale in step_scales {
         let step = (module_size * scale).max(0.25);
 
-        // Coupled edge moves first: right-edge shift, right-edge perspective squeeze/expand,
+        // Adjust left-bottom (BL) and left-top (TL) first so a TR-bracket-anchored quad
+        // with an accurate right edge fixes a noisy BL before shifting TR/BR.
+        for corner_idx in [3usize, 0] {
+            for sign in [-1.0, 1.0] {
+                let d = sign * step;
+
+                let mut t = corners;
+                if let Some(c) = t.get_mut(corner_idx) {
+                    c.0 += d;
+                }
+                try_trial(t, &mut corners, &mut best_score);
+
+                let mut t = corners;
+                if let Some(c) = t.get_mut(corner_idx) {
+                    c.1 += d;
+                }
+                try_trial(t, &mut corners, &mut best_score);
+            }
+        }
+
+        // Coupled edge moves: right-edge shift, right-edge perspective squeeze/expand,
         // bottom-edge shift, top-edge shift.
         for sign in [-1.0, 1.0] {
             let d = sign * step;

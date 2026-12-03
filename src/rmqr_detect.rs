@@ -313,6 +313,323 @@ where
     deduplicate_regions(regions)
 }
 
+/// Fallback region matcher that recovers the rMQR version from **Copy 2** of the
+/// 18-bit format information located adjacent to the 5x5 sub-finder (ISO/IEC 23941).
+///
+/// Invoked only when Copy 1 (next to the 7x7 main finder) fails to produce a valid
+/// grid — e.g. when scratches, glare, or shadows damage `>= 4` bits of Copy 1 while
+/// the sub-finder and Copy 2 remain readable.
+pub(crate) fn match_rmqr_patterns_via_sub_finder<S>(
+    img: &PreparedImage<S>,
+    patterns: &[RmqrFinderPattern],
+) -> Vec<RmqrRegion>
+where
+    S: ImageBuffer,
+{
+    // Exact ISO/IEC 23941 Copy-2 bit offsets `(du, dv)` relative to the 5x5 sub-finder
+    // center `(W - 2.5, H - 2.5)`, matching `read_format_from_sub_finder` bit order.
+    const SUB_FORMAT_OFFSETS: [(f64, f64); 18] = [
+        (0.0, -3.0),
+        (-1.0, -3.0),
+        (-2.0, -3.0),
+        (-3.0, 1.0),
+        (-3.0, 0.0),
+        (-3.0, -1.0),
+        (-3.0, -2.0),
+        (-3.0, -3.0),
+        (-4.0, 1.0),
+        (-4.0, 0.0),
+        (-4.0, -1.0),
+        (-4.0, -2.0),
+        (-4.0, -3.0),
+        (-5.0, 1.0),
+        (-5.0, 0.0),
+        (-5.0, -1.0),
+        (-5.0, -2.0),
+        (-5.0, -3.0),
+    ];
+
+    let img_w = img.width() as f64;
+    let img_h = img.height() as f64;
+    let img_w_i32 = i32::try_from(img.width()).unwrap_or(i32::MAX);
+    let img_h_i32 = i32::try_from(img.height()).unwrap_or(i32::MAX);
+    let mut regions: Vec<RmqrRegion> = Vec::new();
+
+    // Cap to top 4 candidate main finders (already quality-ranked by bridged detector)
+    // so worst-case Copy-2 scanning stays fast even on heavily cluttered/scratched images.
+    for main in patterns.iter().filter(|p| p.is_main_finder).take(4) {
+        for rot in 0..4usize {
+            let rotated_corners = get_rotated_corners(&main.corners, rot);
+            let outer = finder_outer_corners(&rotated_corners);
+            let ux = (outer[1].0 - outer[0].0) / 7.0;
+            let uy = (outer[1].1 - outer[0].1) / 7.0;
+            let vx = (outer[3].0 - outer[0].0) / 7.0;
+            let vy = (outer[3].1 - outer[0].1) / 7.0;
+            let ms = (ux.hypot(uy) + vx.hypot(vy)) * 0.5;
+            if ms < 2.0 {
+                continue;
+            }
+            let det = ux * vy - uy * vx;
+            if det.abs() < f64::EPSILON {
+                continue;
+            }
+
+            // Skip rotations pointing immediately off-canvas (even minimum width 27 won't fit).
+            let min_sub_x = outer[0].0 + 18.0 * ux + 4.5 * vx;
+            let min_sub_y = outer[0].1 + 18.0 * uy + 4.5 * vy;
+            if min_sub_x < 0.0 || min_sub_y < 0.0 || min_sub_x >= img_w || min_sub_y >= img_h {
+                continue;
+            }
+
+            // Skip quiet-zone rotations: require at least a few dark pixels in the
+            // symbol body directly to the right of the main finder (`u in 8..13, v in 0..6`).
+            let mut body_dark = 0u32;
+            for col in 8..=12 {
+                for row in 0..=5 {
+                    let px = outer[0].0 + (col as f64 + 0.5) * ux + (row as f64 + 0.5) * vx;
+                    let py = outer[0].1 + (col as f64 + 0.5) * uy + (row as f64 + 0.5) * vy;
+                    if get_pixel_safe(img, px, py) != 0 {
+                        body_dark += 1;
+                    }
+                }
+            }
+            if body_dark < 3 {
+                continue;
+            }
+
+            // Scan the `+u` corridor for candidate 5x5 sub-finders across scales.
+            #[derive(Clone, Copy)]
+            struct SubHit {
+                score: f64,
+                x: f64,
+                y: f64,
+                su: (f64, f64),
+                sv: (f64, f64),
+            }
+            let mut sub_hits: Vec<SubHit> = Vec::new();
+            for scale in [1.0f64, 0.78, 0.65, 1.25] {
+                let su = (ux * scale, uy * scale);
+                let sv = (vx * scale, vy * scale);
+                let scaled_ms = ms * scale;
+                if scaled_ms < 2.0 {
+                    continue;
+                }
+                let mut iu = 36i32; // u = 18.0 ..= 145.0 in 0.5-module steps
+                while iu <= 290 {
+                    let u = f64::from(iu) * 0.5;
+                    let mut iv = 7i32; // v = 3.5 ..= 16.5 in 0.5-module steps
+                    while iv <= 33 {
+                        let v = f64::from(iv) * 0.5;
+                        let px = outer[0].0 + u * ux + v * vx;
+                        let py = outer[0].1 + u * uy + v * vy;
+                        if px >= 0.0
+                            && py >= 0.0
+                            && px < img_w
+                            && py < img_h
+                            && get_pixel_safe(img, px, py) != 0
+                        {
+                            let s = crate::rmqr_grid::score_sub_finder_fast(
+                                img, px, py, su, sv, scaled_ms,
+                            );
+                            if s >= 0.78 {
+                                sub_hits.push(SubHit { score: s, x: px, y: py, su, sv });
+                            }
+                        }
+                        iv += 1;
+                    }
+                    iu += 1;
+                }
+                if sub_hits.iter().any(|h| h.score >= 0.94) {
+                    break;
+                }
+            }
+
+            sub_hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+            let min_sep = ms * 3.0;
+            let mut peaks: Vec<SubHit> = Vec::with_capacity(6);
+            for hit in sub_hits {
+                if peaks.iter().any(|p| (hit.x - p.x).hypot(hit.y - p.y) < min_sep) {
+                    continue;
+                }
+                peaks.push(hit);
+                if peaks.len() >= 6 {
+                    break;
+                }
+            }
+
+            // Probe Copy 2 next to each matched 5x5 sub-finder peak.
+            for peak in peaks {
+                let (cx, cy) = crate::rmqr_grid::find_black_centroid_oriented(
+                    img, peak.x, peak.y, peak.su, peak.sv,
+                );
+
+                let read_copy2 = |su: (f64, f64), sv: (f64, f64), ox: f64, oy: f64| -> u32 {
+                    let mut bits = 0u32;
+                    for &(du, dv) in &SUB_FORMAT_OFFSETS {
+                        let bu = du + ox;
+                        let bv = dv + oy;
+                        let mut black = 0u32;
+                        for &(su_off, sv_off) in
+                            &[(0.0, 0.0), (-0.2, 0.0), (0.2, 0.0), (0.0, -0.2), (0.0, 0.2)]
+                        {
+                            let px = cx + (bu + su_off) * su.0 + (bv + sv_off) * sv.0;
+                            let py = cy + (bu + su_off) * su.1 + (bv + sv_off) * sv.1;
+                            black += u32::from(get_pixel_safe(img, px, py) != 0);
+                        }
+                        bits = (bits << 1) | u32::from(black >= 3);
+                    }
+                    bits
+                };
+
+                let mut matched_versions: Vec<(u32, f64, usize, usize)> = Vec::new();
+                let dx = cx - outer[0].0;
+                let dy = cy - outer[0].1;
+                let u_est = (dx * vy - dy * vx) / det;
+                let v_est = (ux * dy - uy * dx) / det;
+                if u_est <= 10.0 || v_est <= 2.0 {
+                    continue;
+                }
+
+                let geom_err = |w: usize, h: usize| -> f64 {
+                    let uw = (w as f64 - 2.5).max(1.0);
+                    let vh = (h as f64 - 2.5).max(1.0);
+                    (u_est / uw).ln().abs() + (v_est / vh).ln().abs()
+                };
+
+                // Probe both isotropic and anisotropic `u`-scale adjustments to handle
+                // cylindrical/yaw foreshortening at the right edge across Copy 2 (`du = -5..0`).
+                const SCALE_PAIRS: [(f64, f64); 7] = [
+                    (1.0, 1.0),
+                    (0.85, 1.0),
+                    (0.72, 1.0),
+                    (1.15, 1.0),
+                    (0.90, 0.90),
+                    (1.10, 1.10),
+                    (0.80, 1.10),
+                ];
+                for &(su_adj, sv_adj) in &SCALE_PAIRS {
+                    let su = (peak.su.0 * su_adj, peak.su.1 * su_adj);
+                    let sv = (peak.sv.0 * sv_adj, peak.sv.1 * sv_adj);
+                    for &(ox, oy) in
+                        &[(0.0, 0.0), (-0.25, 0.0), (0.25, 0.0), (0.0, -0.25), (0.0, 0.25)]
+                    {
+                        let raw_bits = read_copy2(su, sv, ox, oy);
+                        if let Some(corrected) = correct_rmqr_format_pattern(raw_bits, true) {
+                            let dist = (raw_bits ^ corrected).count_ones();
+                            if dist <= 3 {
+                                let data_val = extract_format_data(corrected, true);
+                                let v_idx = (data_val & 0x1F) as usize;
+                                if let Some(info) = RMQR_VERSION_DATA.get(v_idx) {
+                                    let ge = geom_err(info.width, info.height);
+                                    if let Some(existing) = matched_versions
+                                        .iter_mut()
+                                        .find(|(_, _, w, h)| *w == info.width && *h == info.height)
+                                    {
+                                        if dist < existing.0 {
+                                            existing.0 = dist;
+                                        }
+                                    } else {
+                                        matched_versions.push((dist, ge, info.width, info.height));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if matched_versions.iter().any(|&(d, _, _, _)| d == 0) {
+                        break;
+                    }
+                }
+
+                // If Copy 2 also suffered heavy scratch damage (no dist <= 1 match) on a
+                // high-confidence 5x5 sub-finder, add the 2 geometrically closest `(W, H)`
+                // versions by `(u_est, v_est)` log-ratio distance for structural verification.
+                if peak.score >= 0.80 && !matched_versions.iter().any(|&(d, _, _, _)| d <= 1) {
+                    let mut by_geom: Vec<(f64, usize, usize)> = RMQR_VERSION_DATA
+                        .iter()
+                        .map(|info| (geom_err(info.width, info.height), info.width, info.height))
+                        .collect();
+                    by_geom.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    for (ge, w, h) in by_geom.into_iter().take(2) {
+                        if !matched_versions.iter().any(|&(_, _, ew, eh)| ew == w && eh == h) {
+                            matched_versions.push((4, ge, w, h));
+                        }
+                    }
+                }
+
+                matched_versions.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+                for (dist, _, width, height) in matched_versions.into_iter().take(3) {
+                    let width_f = width as f64;
+                    let height_f = height as f64;
+                    if !(width_f * 0.45..=width_f * 1.85).contains(&u_est)
+                        || !(height_f * 0.35..=height_f * 2.0).contains(&v_est)
+                    {
+                        continue;
+                    }
+
+                    crate::debug_log!(
+                        "[rMQR] Copy-2 sub-finder recovery matched {}x{} (rot={}, dist={}, sub=({:.1},{:.1}), score={:.3})",
+                        width,
+                        height,
+                        rot,
+                        dist,
+                        cx,
+                        cy,
+                        peak.score
+                    );
+
+                    let margin = trunc_to_i32(ms * (width_f * 0.40).max(10.0));
+                    let corners = [
+                        Point { x: round_to_i32(outer[0].0), y: round_to_i32(outer[0].1) },
+                        Point {
+                            x: round_to_i32(outer[0].0 + width_f * ux),
+                            y: round_to_i32(outer[0].1 + width_f * uy),
+                        },
+                        Point {
+                            x: round_to_i32(outer[0].0 + width_f * ux + height_f * vx),
+                            y: round_to_i32(outer[0].1 + width_f * uy + height_f * vy),
+                        },
+                        Point {
+                            x: round_to_i32(outer[0].0 + height_f * vx),
+                            y: round_to_i32(outer[0].1 + height_f * vy),
+                        },
+                    ];
+                    let ok = corners.iter().all(|c| {
+                        c.x >= -margin
+                            && c.x <= img_w_i32.saturating_add(margin)
+                            && c.y >= -margin
+                            && c.y <= img_h_i32.saturating_add(margin)
+                    });
+                    if !ok {
+                        continue;
+                    }
+
+                    let rot_persp =
+                        Perspective::create_f64(&outer, 7.0, 7.0).unwrap_or_else(|| main.c.clone());
+                    let rot_center = rot_persp.map(3.5, 3.5);
+                    let rotated_main = RmqrFinderPattern {
+                        corners: rotated_corners,
+                        center: rot_center,
+                        c: rot_persp,
+                        is_main_finder: true,
+                        module_size: ms,
+                    };
+                    let virtual_sub = create_virtual_sub_pattern(cx, cy, ms);
+                    regions.push(RmqrRegion {
+                        main_finder: rotated_main,
+                        sub_finder: Some(virtual_sub),
+                        corners,
+                        width,
+                        height,
+                    });
+                }
+            }
+        }
+    }
+
+    deduplicate_regions(regions)
+}
+
 /// Probe format info in all 4 rotations, return (width, height, rotation_index) for valid ones
 fn probe_format_info_multidir<S>(
     img: &PreparedImage<S>,

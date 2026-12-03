@@ -323,6 +323,16 @@ where
                 let mut temp_buf = Vec::new();
                 match decode_rmqr_payload(&meta, stream, &mut temp_buf) {
                     Ok(_) => {
+                        // Reject empty terminator-only payloads produced by erasure-assisted
+                        // RS decoding (high false-positive risk when a mislocalized grid lands
+                        // on a 000 terminator prefix).
+                        if label == "erasure" && temp_buf.is_empty() {
+                            crate::debug_log!(
+                                "[rMQR] Warning: Ignoring empty payload from erasure RS (errors={}).",
+                                error_count
+                            );
+                            continue;
+                        }
                         crate::debug_log!(
                             "[rMQR] SUCCESS: Decoded using {} [{}] (errors={}). Payload valid.",
                             source,
@@ -358,23 +368,24 @@ where
         // Pass 2: Confidence-ordered progressive erasure-assisted RS decoding.
         if let Some(ecc_params) = meta.version.info().ecc.get(usize::from(meta.ecc_level)) {
             let total_ecc = ecc_params.bs.saturating_sub(ecc_params.dw);
+            let max_safe_erasures = total_ecc.saturating_sub(2 * ecc_params.ns.max(1));
             let mut low_conf: Vec<(u8, usize)> = byte_conf
                 .iter()
                 .enumerate()
                 .filter_map(|(byte_idx, &conf)| (conf < 200).then_some((conf, byte_idx)))
                 .collect();
 
-            if !low_conf.is_empty() && total_ecc > 0 {
+            if !low_conf.is_empty() && max_safe_erasures > 0 {
                 low_conf.sort_unstable();
                 let sorted_indices: Vec<usize> = low_conf.iter().map(|&(_, idx)| idx).collect();
-                let very_low_n = low_conf.iter().take_while(|&&(c, _)| c < 64).count();
-                let med_low_n = low_conf.iter().take_while(|&&(c, _)| c < 128).count();
-                let half_cap = (total_ecc / 2).max(1).min(sorted_indices.len());
-                let three_quarter_cap = ((total_ecc * 3) / 4).max(1).min(sorted_indices.len());
+                let limit = sorted_indices.len().min(max_safe_erasures);
+                let quarter_cap = (total_ecc / 4).max(1).min(limit);
+                let half_cap = (total_ecc / 2).max(1).min(limit);
+                let three_quarter_cap = ((total_ecc * 3) / 4).max(1).min(limit);
 
                 let mut prev_n = 0usize;
-                for count in [very_low_n, med_low_n, half_cap, three_quarter_cap] {
-                    if count == 0 || count == prev_n {
+                for count in [quarter_cap, half_cap, three_quarter_cap, limit] {
+                    if count == 0 || count <= prev_n {
                         continue;
                     }
                     prev_n = count;

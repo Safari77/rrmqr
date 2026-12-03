@@ -120,7 +120,7 @@ for input_png in "${INPUT_FILES[@]}"; do
         --blurs 0,0.8,1.6,2.4 \
         --qualities 95,70,45,25 \
         --noise 10 \
-        --glare 40 --thermal-defects --scratches 50 --contrast 0.65 --shadow-darkness 0.80 --shadow-softness 4.0 \
+        --glare 40 --thermal-defects --scratches 50 --contrast 0.35 --shadow-darkness 0.80 --shadow-softness 4.0 \
         --max-samples "${MAX_SAMPLES}" \
         "${sweep_extra_args[@]}" \
         "${input_png}" \

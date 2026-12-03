@@ -186,10 +186,13 @@ fn decode_with_ns(
         let mut full_block = data.clone();
         full_block.extend_from_slice(ecc);
 
-        // Keep highest-priority erasures up to this block's parity capacity.
+        // Keep highest-priority erasures while preserving at least 2 parity symbols
+        // per block for syndrome verification so RS cannot hallucinate valid codewords
+        // when many bytes have low contrast/confidence.
+        let max_block_erasures = ecc.len().saturating_sub(2);
         ranked_erasures.sort_unstable_by_key(|&(rank, _)| rank);
         let erasures: Vec<usize> =
-            ranked_erasures.into_iter().take(ecc.len()).map(|(_, pos)| pos).collect();
+            ranked_erasures.into_iter().take(max_block_erasures).map(|(_, pos)| pos).collect();
 
         let errors = correct_rmqr_block(&mut full_block, ecc.len(), &erasures)?;
         if errors > 0 {

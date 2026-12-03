@@ -709,6 +709,92 @@ pub trait AreaFiller {
     fn update(&mut self, row: Row);
 }
 
+/// Run fast flood-fill rMQR detection (standard capstones + Copy 1 format info) on a
+/// single binarized `PreparedImage`, without expensive bridged/Copy-2 scanning.
+fn detect_rmqr_fast_on_image<S: ImageBuffer + Clone>(
+    img: &PreparedImage<S>,
+) -> Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> {
+    let mut best: Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> = Vec::new();
+    let mut clone = img.clone();
+    let caps = crate::capstones_from_image(&mut clone);
+    let patterns = crate::rmqr_detect::find_rmqr_patterns(&mut clone, &caps);
+    let regions = crate::rmqr_detect::match_rmqr_patterns(&clone, &patterns);
+    locate_best_rmqr_regions(img, &regions, &mut best);
+    best
+}
+
+/// Run full rMQR finder detection (standard flood-fill capstones, Copy-2 sub-finder
+/// format recovery when Copy 1 is damaged, plus bridged/scratched fallback when empty
+/// or low-fitness) on a single binarized `PreparedImage`.
+fn detect_rmqr_best_on_image<S: ImageBuffer + Clone>(
+    img: &PreparedImage<S>,
+) -> Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> {
+    let mut best: Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> = Vec::new();
+    let mut clone = img.clone();
+    let caps = crate::capstones_from_image(&mut clone);
+    let patterns = crate::rmqr_detect::find_rmqr_patterns(&mut clone, &caps);
+    let regions = crate::rmqr_detect::match_rmqr_patterns(&clone, &patterns);
+    locate_best_rmqr_regions(img, &regions, &mut best);
+
+    if best.is_empty() && !patterns.is_empty() {
+        let sub_regions = crate::rmqr_detect::match_rmqr_patterns_via_sub_finder(img, &patterns);
+        locate_best_rmqr_regions(img, &sub_regions, &mut best);
+    }
+
+    if best.is_empty() || best.iter().any(|(_, loc)| loc.fitness_ratio < 0.83) {
+        let bridged = crate::detect::find_bridged_capstones(img);
+        if !bridged.is_empty() {
+            let mut bridged_clone = img.clone();
+            let b_pat = crate::rmqr_detect::find_rmqr_patterns(&mut bridged_clone, &bridged);
+            let b_reg = crate::rmqr_detect::match_rmqr_patterns(&bridged_clone, &b_pat);
+            locate_best_rmqr_regions(img, &b_reg, &mut best);
+
+            if best.is_empty() {
+                let b_sub_reg = crate::rmqr_detect::match_rmqr_patterns_via_sub_finder(img, &b_pat);
+                locate_best_rmqr_regions(img, &b_sub_reg, &mut best);
+            }
+        }
+    }
+    best
+}
+
+/// Fast integer 3x3 Gaussian blur (`[1,2,1; 2,4,2; 1,2,1] / 16`) with edge clamping.
+/// Reduces per-pixel Gaussian sensor noise by ~2.7x while preserving module edges.
+fn gaussian_blur_3x3(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; w.saturating_mul(h)];
+    let px = |x: usize, y: usize| -> u32 {
+        u32::from(src.get(y.saturating_mul(w).saturating_add(x)).copied().unwrap_or(0))
+    };
+    let max_x = w - 1;
+    let max_y = h - 1;
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(max_y);
+        let row_off = y * w;
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(max_x);
+            let sum = px(xm, ym)
+                + 2 * px(x, ym)
+                + px(xp, ym)
+                + 2 * px(xm, y)
+                + 4 * px(x, y)
+                + 2 * px(xp, y)
+                + px(xm, yp)
+                + 2 * px(x, yp)
+                + px(xp, yp);
+            let blurred = u8::try_from((sum + 8) >> 4).unwrap_or(255);
+            if let Some(slot) = out.get_mut(row_off + x) {
+                *slot = blurred;
+            }
+        }
+    }
+    out
+}
+
 fn locate_best_rmqr_regions<S: ImageBuffer>(
     img: &PreparedImage<S>,
     region_list: &[crate::rmqr_detect::RmqrRegion],
@@ -958,101 +1044,207 @@ where
         let mut best_per_finder: Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> = Vec::new();
         locate_best_rmqr_regions(self, &regions, &mut best_per_finder);
 
-        // Fallback 1: For scratched, shaded, blurred, or rotated 7x7 finders where
-        // connected-component flood-fill failed (e.g. a scratch bridged the white ring
-        // or connected the outer border to another component). Run before Wolf-Jolion so
-        // clean Otsu images recover immediately without re-binarizing.
-        if best_per_finder.is_empty() {
-            let bridged_caps = crate::detect::find_bridged_capstones(self);
-            if !bridged_caps.is_empty() {
-                crate::debug_log!(
-                    "[rMQR-DEBUG] Bridged fallback found {} capstones",
-                    bridged_caps.len()
-                );
-                let bridged_patterns =
-                    crate::rmqr_detect::find_rmqr_patterns(&mut img_clone, &bridged_caps);
-                let bridged_regions =
-                    crate::rmqr_detect::match_rmqr_patterns(&img_clone, &bridged_patterns);
-                crate::debug_log!(
-                    "[rMQR-DEBUG] Bridged fallback matched {} rMQR regions",
-                    bridged_regions.len()
-                );
-                locate_best_rmqr_regions(self, &bridged_regions, &mut best_per_finder);
-            }
-        }
+        let low_fitness = |list: &[(Point, crate::rmqr_grid::RmqrGridLocation)]| -> bool {
+            list.is_empty() || list.iter().any(|(_, loc)| loc.fitness_ratio < 0.83)
+        };
 
-        // Fallback 2: When default global Otsu finds no valid rMQR grids — or only
-        // low-fitness grids (< 78%, typical under cylindrical shading, cast shadows, or
-        // glare where one end of the symbol is washed out by a single global threshold) —
-        // reconstruct the original grayscale pixels from `(buffer, confidence, global_threshold)`
-        // and retry with local Wolf-Jolion thresholding (including bridged finder recovery).
-        let needs_wj = best_per_finder.is_empty()
-            || best_per_finder.iter().any(|(_, loc)| loc.fitness_ratio < 0.78);
-        if needs_wj
-            && let (Some(thresh), Some(conf)) = (self.global_threshold, self.confidence.clone())
-        {
+        // Cost-ordered fallback cascade when default Otsu + flood-fill + Copy-1 finds no
+        // grid or only a low-fitness grid (< 83%):
+        //   1. Fast local Wolf-Jolion (flood-fill + Copy-1 only) — handles glare/shading
+        //      on wide images in ~15ms without touching bridged/Copy-2 scanning.
+        //   2. Copy-2 & bridged finder recovery on Otsu (for scratched/bridged finders
+        //      under clean global contrast).
+        //   3. Full Wolf-Jolion (with Copy-2 + bridged) and 3x3 Gaussian-denoised Otsu +
+        //      Wolf-Jolion (for low-contrast noisy/scratched captures).
+        if low_fitness(&best_per_finder) {
             let w = self.width();
             let h = self.height();
-            let mut pixels = vec![0u8; w.saturating_mul(h)];
-            for y in 0..h {
-                let row_off = y * w;
-                for x in 0..w {
-                    let is_black = self.buffer.get_pixel(x, y) != 0;
-                    let c = conf.get(row_off + x).copied().unwrap_or(0);
-                    let luma =
-                        if is_black { thresh.saturating_sub(c) } else { thresh.saturating_add(c) };
-                    if let Some(slot) = pixels.get_mut(row_off + x) {
-                        *slot = luma;
+            let reconstructed_gray = if let (Some(thresh), Some(conf)) =
+                (self.global_threshold, self.confidence.clone())
+            {
+                let mut pixels = vec![0u8; w.saturating_mul(h)];
+                for y in 0..h {
+                    let row_off = y * w;
+                    for x in 0..w {
+                        let is_black = self.buffer.get_pixel(x, y) != 0;
+                        let c = conf.get(row_off + x).copied().unwrap_or(0);
+                        let luma = if is_black {
+                            thresh.saturating_sub(c)
+                        } else {
+                            thresh.saturating_add(c)
+                        };
+                        if let Some(slot) = pixels.get_mut(row_off + x) {
+                            *slot = luma;
+                        }
+                    }
+                }
+                Some(pixels)
+            } else {
+                None
+            };
+
+            let mut adopted_img: Option<PreparedImage<BasicImageBuffer>> = None;
+            let try_adopt =
+                |label: &str,
+                 cand_img: PreparedImage<BasicImageBuffer>,
+                 cand_best: Vec<(Point, crate::rmqr_grid::RmqrGridLocation)>,
+                 best_per_finder: &mut Vec<(Point, crate::rmqr_grid::RmqrGridLocation)>,
+                 adopted_img: &mut Option<PreparedImage<BasicImageBuffer>>| {
+                    let cur_min = best_per_finder
+                        .iter()
+                        .map(|(_, loc)| loc.fitness_ratio)
+                        .fold(f64::INFINITY, f64::min);
+                    let cand_min = cand_best
+                        .iter()
+                        .map(|(_, loc)| loc.fitness_ratio)
+                        .fold(f64::INFINITY, f64::min);
+                    let adopt = !cand_best.is_empty()
+                        && (best_per_finder.is_empty()
+                            || cand_best.len() > best_per_finder.len()
+                            || (cand_best.len() == best_per_finder.len()
+                                && cand_min > cur_min + 0.04));
+                    if adopt {
+                        crate::debug_log!(
+                            "[rMQR-DEBUG] {} fallback adopted {} rMQR grids (min fitness {:.1}% -> {:.1}%)",
+                            label,
+                            cand_best.len(),
+                            if cur_min.is_finite() { cur_min * 100.0 } else { 0.0 },
+                            cand_min * 100.0
+                        );
+                        *best_per_finder = cand_best;
+                        *adopted_img = Some(cand_img);
+                    }
+                };
+
+            // Stage 1: Fast local Wolf-Jolion (flood-fill + Copy-1 only)
+            let wj_img = reconstructed_gray.as_ref().map(|pixels| {
+                let raw_buf = BasicImageBuffer { w, h, pixels: pixels.clone().into_boxed_slice() };
+                PreparedImage::prepare_wolf_jolion(raw_buf, w, h, 50, 0.5)
+            });
+            if let Some(ref wj) = wj_img {
+                let wj_fast = detect_rmqr_fast_on_image(wj);
+                try_adopt(
+                    "Wolf-Jolion",
+                    wj.clone(),
+                    wj_fast,
+                    &mut best_per_finder,
+                    &mut adopted_img,
+                );
+            }
+
+            // Stage 2: Copy-2 and bridged finder recovery on Otsu
+            if low_fitness(&best_per_finder) {
+                let mut otsu_best = best_per_finder.clone();
+                if otsu_best.is_empty() && !patterns.is_empty() {
+                    let sub_regions =
+                        crate::rmqr_detect::match_rmqr_patterns_via_sub_finder(self, &patterns);
+                    locate_best_rmqr_regions(self, &sub_regions, &mut otsu_best);
+                }
+                if low_fitness(&otsu_best) {
+                    let bridged_caps = crate::detect::find_bridged_capstones(self);
+                    if !bridged_caps.is_empty() {
+                        crate::debug_log!(
+                            "[rMQR-DEBUG] Bridged fallback found {} capstones",
+                            bridged_caps.len()
+                        );
+                        let mut bridged_clone = self.clone();
+                        let bridged_patterns = crate::rmqr_detect::find_rmqr_patterns(
+                            &mut bridged_clone,
+                            &bridged_caps,
+                        );
+                        let bridged_regions = crate::rmqr_detect::match_rmqr_patterns(
+                            &bridged_clone,
+                            &bridged_patterns,
+                        );
+                        crate::debug_log!(
+                            "[rMQR-DEBUG] Bridged fallback matched {} rMQR regions",
+                            bridged_regions.len()
+                        );
+                        locate_best_rmqr_regions(self, &bridged_regions, &mut otsu_best);
+
+                        if otsu_best.is_empty() {
+                            let b_sub_regions =
+                                crate::rmqr_detect::match_rmqr_patterns_via_sub_finder(
+                                    self,
+                                    &bridged_patterns,
+                                );
+                            locate_best_rmqr_regions(self, &b_sub_regions, &mut otsu_best);
+                        }
+                    }
+                }
+                let cur_min = best_per_finder
+                    .iter()
+                    .map(|(_, loc)| loc.fitness_ratio)
+                    .fold(f64::INFINITY, f64::min);
+                let otsu_min = otsu_best
+                    .iter()
+                    .map(|(_, loc)| loc.fitness_ratio)
+                    .fold(f64::INFINITY, f64::min);
+                let adopt_otsu = !otsu_best.is_empty()
+                    && (best_per_finder.is_empty()
+                        || otsu_best.len() > best_per_finder.len()
+                        || (otsu_best.len() == best_per_finder.len() && otsu_min > cur_min + 0.04));
+                if adopt_otsu {
+                    best_per_finder = otsu_best;
+                    adopted_img = None;
+                }
+            }
+
+            // Stage 3: Full bridged/Copy-2 on Wolf-Jolion + 3x3 Gaussian-denoised Otsu & Wolf-Jolion
+            if low_fitness(&best_per_finder) {
+                if let Some(wj) = wj_img {
+                    let wj_full = detect_rmqr_best_on_image(&wj);
+                    try_adopt(
+                        "Wolf-Jolion-Full",
+                        wj,
+                        wj_full,
+                        &mut best_per_finder,
+                        &mut adopted_img,
+                    );
+                }
+
+                if low_fitness(&best_per_finder)
+                    && let Some(pixels) = reconstructed_gray
+                {
+                    let smoothed = gaussian_blur_3x3(&pixels, w, h);
+                    let smooth_otsu_buf =
+                        BasicImageBuffer { w, h, pixels: smoothed.clone().into_boxed_slice() };
+                    let smooth_otsu = PreparedImage::prepare(smooth_otsu_buf);
+                    let smooth_otsu_best = detect_rmqr_best_on_image(&smooth_otsu);
+                    try_adopt(
+                        "Denoised-Otsu",
+                        smooth_otsu,
+                        smooth_otsu_best,
+                        &mut best_per_finder,
+                        &mut adopted_img,
+                    );
+
+                    if low_fitness(&best_per_finder) {
+                        let smooth_wj_buf =
+                            BasicImageBuffer { w, h, pixels: smoothed.into_boxed_slice() };
+                        let smooth_wj =
+                            PreparedImage::prepare_wolf_jolion(smooth_wj_buf, w, h, 40, 0.45);
+                        let smooth_wj_best = detect_rmqr_best_on_image(&smooth_wj);
+                        try_adopt(
+                            "Denoised-Wolf-Jolion",
+                            smooth_wj,
+                            smooth_wj_best,
+                            &mut best_per_finder,
+                            &mut adopted_img,
+                        );
                     }
                 }
             }
-            let gray_buf = BasicImageBuffer { w, h, pixels: pixels.into_boxed_slice() };
-            let wj_img = PreparedImage::prepare_wolf_jolion(gray_buf, w, h, 50, 0.5);
-            let mut wj_clone = wj_img.clone();
-            let wj_caps = crate::capstones_from_image(&mut wj_clone);
-            let wj_patterns = crate::rmqr_detect::find_rmqr_patterns(&mut wj_clone, &wj_caps);
-            let wj_regions = crate::rmqr_detect::match_rmqr_patterns(&wj_clone, &wj_patterns);
-            let mut wj_best: Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> = Vec::new();
-            locate_best_rmqr_regions(&wj_img, &wj_regions, &mut wj_best);
 
-            if wj_best.is_empty() {
-                let wj_bridged = crate::detect::find_bridged_capstones(&wj_img);
-                if !wj_bridged.is_empty() {
-                    let mut wj_clone2 = wj_img.clone();
-                    let wj_b_pat =
-                        crate::rmqr_detect::find_rmqr_patterns(&mut wj_clone2, &wj_bridged);
-                    let wj_b_reg = crate::rmqr_detect::match_rmqr_patterns(&wj_clone2, &wj_b_pat);
-                    locate_best_rmqr_regions(&wj_img, &wj_b_reg, &mut wj_best);
-                }
-            }
-
-            let otsu_min = best_per_finder
-                .iter()
-                .map(|(_, loc)| loc.fitness_ratio)
-                .fold(f64::INFINITY, f64::min);
-            let wj_min =
-                wj_best.iter().map(|(_, loc)| loc.fitness_ratio).fold(f64::INFINITY, f64::min);
-            let adopt_wj = !wj_best.is_empty()
-                && (best_per_finder.is_empty()
-                    || wj_best.len() > best_per_finder.len()
-                    || (wj_best.len() == best_per_finder.len() && wj_min > otsu_min + 0.04));
-
-            if adopt_wj {
-                crate::debug_log!(
-                    "[rMQR-DEBUG] Wolf-Jolion fallback adopted {} rMQR grids (min fitness {:.1}% -> {:.1}%)",
-                    wj_best.len(),
-                    if otsu_min.is_finite() { otsu_min * 100.0 } else { 0.0 },
-                    wj_min * 100.0
-                );
+            if let Some(best_img) = adopted_img {
                 for y in 0..h {
                     for x in 0..w {
-                        self.buffer.set_pixel(x, y, wj_img.buffer.get_pixel(x, y));
+                        self.buffer.set_pixel(x, y, best_img.buffer.get_pixel(x, y));
                     }
                 }
                 self.cache.clear();
-                self.confidence = wj_img.confidence;
-                self.global_threshold = None;
-                best_per_finder = wj_best;
+                self.confidence = best_img.confidence;
+                self.global_threshold = best_img.global_threshold;
             }
         }
 
