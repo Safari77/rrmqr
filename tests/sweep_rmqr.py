@@ -162,11 +162,22 @@ def apply_perspective_tilt(
         dtype=np.float32,
     )
 
-    homography = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    min_x = min(0.0, float(np.floor(dst_pts[:, 0].min())))
+    min_y = min(0.0, float(np.floor(dst_pts[:, 1].min())))
+    max_x = max(float(w - 1), float(np.ceil(dst_pts[:, 0].max())))
+    max_y = max(float(h - 1), float(np.ceil(dst_pts[:, 1].max())))
+
+    dst_pts_shifted = dst_pts.copy()
+    dst_pts_shifted[:, 0] -= min_x
+    dst_pts_shifted[:, 1] -= min_y
+    out_w = int(max_x - min_x) + 1
+    out_h = int(max_y - min_y) + 1
+
+    homography = cv2.getPerspectiveTransform(src_pts, dst_pts_shifted)
     warped = cv2.warpPerspective(
         img,
         homography,
-        (w, h),
+        (out_w, out_h),
         flags=cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=bg_value,
@@ -219,6 +230,7 @@ def project_points(
     pts_src: np.ndarray,
     margin_px: int,
     padded_shape: tuple[int, int],
+    tilted_shape: tuple[int, int],
     out_shape: tuple[int, int],
     radius_ratio: float,
     focal_ratio: float,
@@ -226,6 +238,7 @@ def project_points(
 ) -> tuple[np.ndarray, bool, bool]:
     """Forward-project input pixel-center coordinates through pad -> cylinder -> tilt -> resize."""
     h, w = padded_shape
+    tilt_h, tilt_w = tilted_shape
     out_h, out_w = out_shape
     cx = (w - 1) / 2.0
     cy = (h - 1) / 2.0
@@ -253,8 +266,8 @@ def project_points(
     pts = proj[:, :2] / proj[:, 2:3]
 
     # 4. OpenCV resize pixel-center scaling.
-    sx = out_w / float(w)
-    sy = out_h / float(h)
+    sx = out_w / float(tilt_w)
+    sy = out_h / float(tilt_h)
     pts[:, 0] = (pts[:, 0] + 0.5) * sx - 0.5
     pts[:, 1] = (pts[:, 1] + 0.5) * sy - 0.5
 
@@ -450,6 +463,7 @@ def main() -> int:
             all_src,
             margin_px=args.margin_px,
             padded_shape=padded_shape,
+            tilted_shape=tilted.shape[:2],
             out_shape=final_img.shape[:2],
             radius_ratio=radius_ratio,
             focal_ratio=focal_ratio,

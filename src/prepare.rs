@@ -64,6 +64,11 @@ pub struct PreparedImage<S> {
     /// Per-pixel binarization margin `|luma - threshold|` (`0..=255`) for soft-decision
     /// erasure marking, shared across clones via `Arc`.
     confidence: Option<Arc<[u8]>>,
+    /// Global Otsu threshold used when binarizing with default global thresholding.
+    /// Combined with `confidence` and `buffer`, this allows lossless grayscale
+    /// reconstruction for local Wolf-Jolion fallback when global Otsu fails on
+    /// unevenly illuminated or cylindrically shaded rMQR codes.
+    global_threshold: Option<u8>,
 }
 
 pub trait ImageBuffer {
@@ -263,6 +268,7 @@ where
                 buffer: buf,
                 cache: LruCache::new(REGION_CACHE_CAP),
                 confidence: Some(Arc::from(conf)),
+                global_threshold: Some(final_thresh),
             }
         };
 
@@ -354,6 +360,7 @@ where
                 buffer: buf,
                 cache: LruCache::new(REGION_CACHE_CAP),
                 confidence: None,
+                global_threshold: None,
             };
         };
         // 1. Convert S to GrayImage for imageproc and record integral sum for confidence
@@ -409,6 +416,7 @@ where
             buffer: buf,
             cache: LruCache::new(REGION_CACHE_CAP),
             confidence: Some(Arc::from(conf)),
+            global_threshold: None,
         }
     }
 
@@ -423,6 +431,7 @@ where
                 buffer: buf,
                 cache: LruCache::new(REGION_CACHE_CAP),
                 confidence: None,
+                global_threshold: None,
             };
         }
 
@@ -530,6 +539,7 @@ where
             buffer: buf,
             cache: LruCache::new(REGION_CACHE_CAP),
             confidence: Some(Arc::from(conf)),
+            global_threshold: None,
         }
     }
 
@@ -682,6 +692,7 @@ where
             buffer: buf,
             cache: LruCache::new(REGION_CACHE_CAP),
             confidence: Some(Arc::from(conf)),
+            global_threshold: None,
         }
     }
 }
@@ -696,6 +707,58 @@ fn rect_sum(table: &[u64], stride: usize, x0: usize, y0: usize, x1: usize, y1: u
 }
 pub trait AreaFiller {
     fn update(&mut self, row: Row);
+}
+
+fn locate_best_rmqr_regions<S: ImageBuffer>(
+    img: &PreparedImage<S>,
+    region_list: &[crate::rmqr_detect::RmqrRegion],
+    best_per_finder: &mut Vec<(Point, crate::rmqr_grid::RmqrGridLocation)>,
+) {
+    for (i, region) in region_list.iter().enumerate() {
+        let finder_center = region.main_finder.center;
+
+        // If this physical finder already produced a high-confidence grid (>= 85%),
+        // skip lower-priority alternative rotations for the same finder.
+        if best_per_finder.iter().any(|(fc, loc)| {
+            (fc.x - finder_center.x).abs() + (fc.y - finder_center.y).abs() < 10
+                && loc.fitness_ratio >= 0.85
+        }) {
+            crate::debug_log!(
+                "[rMQR-DEBUG] Skipping secondary region {} ({}x{}): finder already matched",
+                i,
+                region.width,
+                region.height
+            );
+            continue;
+        }
+
+        crate::debug_log!(
+            "[rMQR-DEBUG] Processing region {}: {}x{}",
+            i,
+            region.width,
+            region.height
+        );
+
+        if let Some(grid_location) = crate::rmqr_grid::RmqrGridLocation::from_region(img, region) {
+            crate::debug_log!(
+                "[rMQR-DEBUG] Grid location {} created successfully (fitness={:.1}%)",
+                i,
+                grid_location.fitness_ratio * 100.0
+            );
+
+            if let Some((_, existing)) = best_per_finder.iter_mut().find(|(fc, _)| {
+                (fc.x - finder_center.x).abs() + (fc.y - finder_center.y).abs() < 10
+            }) {
+                if grid_location.fitness_ratio > existing.fitness_ratio {
+                    *existing = grid_location;
+                }
+            } else {
+                best_per_finder.push((finder_center, grid_location));
+            }
+        } else {
+            crate::debug_log!("[rMQR-DEBUG] Failed to create grid location for region {}", i);
+        }
+    }
 }
 
 /// Compute Otsu's threshold for optimal binarization
@@ -893,51 +956,75 @@ where
         // physical 7x7 main finder so spurious 90-degree BCH ghost orientations cannot
         // emit phantom DataEcc candidates alongside a valid symbol.
         let mut best_per_finder: Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> = Vec::new();
-        for (i, region) in regions.iter().enumerate() {
-            let finder_center = region.main_finder.center;
+        locate_best_rmqr_regions(self, &regions, &mut best_per_finder);
 
-            // If this physical finder already produced a high-confidence grid (>= 85%),
-            // skip lower-priority alternative rotations for the same finder.
-            if best_per_finder.iter().any(|(fc, loc)| {
-                (fc.x - finder_center.x).abs() + (fc.y - finder_center.y).abs() < 10
-                    && loc.fitness_ratio >= 0.85
-            }) {
-                crate::debug_log!(
-                    "[rMQR-DEBUG] Skipping secondary region {} ({}x{}): finder already matched",
-                    i,
-                    region.width,
-                    region.height
-                );
-                continue;
-            }
-
-            crate::debug_log!(
-                "[rMQR-DEBUG] Processing region {}: {}x{}",
-                i,
-                region.width,
-                region.height
-            );
-
-            if let Some(grid_location) =
-                crate::rmqr_grid::RmqrGridLocation::from_region(self, region)
-            {
-                crate::debug_log!(
-                    "[rMQR-DEBUG] Grid location {} created successfully (fitness={:.1}%)",
-                    i,
-                    grid_location.fitness_ratio * 100.0
-                );
-
-                if let Some((_, existing)) = best_per_finder.iter_mut().find(|(fc, _)| {
-                    (fc.x - finder_center.x).abs() + (fc.y - finder_center.y).abs() < 10
-                }) {
-                    if grid_location.fitness_ratio > existing.fitness_ratio {
-                        *existing = grid_location;
+        // Fallback 1: When default global Otsu finds no valid rMQR grids on an unevenly
+        // illuminated or cylindrically shaded image, reconstruct the original grayscale
+        // pixels from `(buffer, confidence, global_threshold)` and retry with local
+        // Wolf-Jolion thresholding. `self.buffer` is updated only if Wolf-Jolion locates
+        // at least one valid rMQR grid.
+        if best_per_finder.is_empty()
+            && let (Some(thresh), Some(conf)) = (self.global_threshold, self.confidence.clone())
+        {
+            let w = self.width();
+            let h = self.height();
+            let mut pixels = vec![0u8; w.saturating_mul(h)];
+            for y in 0..h {
+                let row_off = y * w;
+                for x in 0..w {
+                    let is_black = self.buffer.get_pixel(x, y) != 0;
+                    let c = conf.get(row_off + x).copied().unwrap_or(0);
+                    let luma =
+                        if is_black { thresh.saturating_sub(c) } else { thresh.saturating_add(c) };
+                    if let Some(slot) = pixels.get_mut(row_off + x) {
+                        *slot = luma;
                     }
-                } else {
-                    best_per_finder.push((finder_center, grid_location));
                 }
-            } else {
-                crate::debug_log!("[rMQR-DEBUG] Failed to create grid location for region {}", i);
+            }
+            let gray_buf = BasicImageBuffer { w, h, pixels: pixels.into_boxed_slice() };
+            let wj_img = PreparedImage::prepare_wolf_jolion(gray_buf, w, h, 50, 0.5);
+            let mut wj_clone = wj_img.clone();
+            let wj_caps = crate::capstones_from_image(&mut wj_clone);
+            let wj_patterns = crate::rmqr_detect::find_rmqr_patterns(&mut wj_clone, &wj_caps);
+            let wj_regions = crate::rmqr_detect::match_rmqr_patterns(&wj_clone, &wj_patterns);
+            let mut wj_best: Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> = Vec::new();
+            locate_best_rmqr_regions(&wj_img, &wj_regions, &mut wj_best);
+
+            if !wj_best.is_empty() {
+                crate::debug_log!(
+                    "[rMQR-DEBUG] Wolf-Jolion fallback recovered {} rMQR grids",
+                    wj_best.len()
+                );
+                for y in 0..h {
+                    for x in 0..w {
+                        self.buffer.set_pixel(x, y, wj_img.buffer.get_pixel(x, y));
+                    }
+                }
+                self.cache.clear();
+                self.confidence = wj_img.confidence;
+                self.global_threshold = None;
+                best_per_finder = wj_best;
+            }
+        }
+
+        // Fallback 2: For heavily shaded, blurred, or foreshortened 7x7 finders where a
+        // 1-2px noise bridge merged the inner 3x3 stone with the outer ring during flood-fill.
+        if best_per_finder.is_empty() {
+            let bridged_caps = crate::detect::find_bridged_capstones(self);
+            if !bridged_caps.is_empty() {
+                crate::debug_log!(
+                    "[rMQR-DEBUG] Bridged fallback found {} capstones",
+                    bridged_caps.len()
+                );
+                let bridged_patterns =
+                    crate::rmqr_detect::find_rmqr_patterns(&mut img_clone, &bridged_caps);
+                let bridged_regions =
+                    crate::rmqr_detect::match_rmqr_patterns(&img_clone, &bridged_patterns);
+                crate::debug_log!(
+                    "[rMQR-DEBUG] Bridged fallback matched {} rMQR regions",
+                    bridged_regions.len()
+                );
+                locate_best_rmqr_regions(self, &bridged_regions, &mut best_per_finder);
             }
         }
 
@@ -1036,7 +1123,12 @@ where
             }
         }
 
-        PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP), confidence: None }
+        PreparedImage {
+            buffer: buf,
+            cache: LruCache::new(REGION_CACHE_CAP),
+            confidence: None,
+            global_threshold: None,
+        }
     }
 
     /// Return the binarization confidence margin (`|luma - threshold|` in `0..=255`) for `(x, y)`.
@@ -1316,7 +1408,12 @@ mod tests {
         }
         let buffer = BasicImageBuffer { w: 3, h: 3, pixels: pixels.into_boxed_slice() };
 
-        PreparedImage { buffer, cache: LruCache::new(REGION_CACHE_CAP), confidence: None }
+        PreparedImage {
+            buffer,
+            cache: LruCache::new(REGION_CACHE_CAP),
+            confidence: None,
+            global_threshold: None,
+        }
     }
 
     #[test]

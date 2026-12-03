@@ -305,7 +305,12 @@ impl RmqrGridLocation {
         // perspective where TR and BR drift independently), locate the Top-Right corner
         // finder bracket (`┐`) directly using the exact right-edge vector from candidate
         // TR to the already-located sub-finder `S`, and solve from (TL, TR, BL, S).
-        let mut tr_rescue_quads: Vec<(i32, [(f64, f64); 4])> = Vec::new();
+        struct TrRescueQuad {
+            score: i32,
+            bracket_rank: usize,
+            quad: [(f64, f64); 4],
+        }
+        let mut tr_rescue_quads: Vec<TrRescueQuad> = Vec::new();
         if let Some((sub_center, sub_scale)) = found_sub
             && max_possible > 0
             && f64::from(best_fitness) < f64::from(max_possible) * 0.92
@@ -338,7 +343,7 @@ impl RmqrGridLocation {
                 max_possible
             );
 
-            for tr_cand in tr_cands {
+            for (bracket_rank, tr_cand) in tr_cands.into_iter().enumerate() {
                 let quad_opt = corners_from_three_and_sub(
                     init_corners[0],
                     tr_cand,
@@ -353,14 +358,15 @@ impl RmqrGridLocation {
                     && let Some(score) = eval_quad(quad)
                 {
                     crate::debug_log!(
-                        "[rMQR Grid]   TR cand ({:.1},{:.1}) -> BR({:.1},{:.1}) score={}",
+                        "[rMQR Grid]   TR cand #{} ({:.1},{:.1}) -> BR({:.1},{:.1}) score={}",
+                        bracket_rank,
                         tr_cand.0,
                         tr_cand.1,
                         quad[2].0,
                         quad[2].1,
                         score
                     );
-                    tr_rescue_quads.push((score, quad));
+                    tr_rescue_quads.push(TrRescueQuad { score, bracket_rank, quad });
                     if score > best_fitness {
                         best_fitness = score;
                         best_corners = quad;
@@ -380,14 +386,37 @@ impl RmqrGridLocation {
             multi_sample,
         );
 
+        // Preserve top TR-bracket-ranked un-jiggled quads for wide curved symbols where
+        // global planar fitness can be out of phase across 100+ modules even for exact corners.
+        let mut top_bracket_quads: Vec<[(f64, f64); 4]> = Vec::new();
+        for entry in &tr_rescue_quads {
+            if entry.bracket_rank < 2 {
+                top_bracket_quads.push(entry.quad);
+            }
+        }
+
         // If the primary jiggle still stalled below 85% (e.g. trapped in a period-2 timing
-        // local minimum on a wide scratched code), also jiggle the top TR-anchored quads.
+        // local minimum on a wide scratched or keystoned code), also jiggle the top
+        // planar-scored AND top TR-bracket-ranked rescue quads.
         if max_possible > 0
             && f64::from(final_score) < f64::from(max_possible) * 0.85
             && !tr_rescue_quads.is_empty()
         {
-            tr_rescue_quads.sort_by_key(|a| std::cmp::Reverse(a.0));
-            for (_, rescue_quad) in tr_rescue_quads.into_iter().take(2) {
+            tr_rescue_quads.sort_by_key(|a| std::cmp::Reverse(a.score));
+            let mut jiggle_pool: Vec<[(f64, f64); 4]> = Vec::with_capacity(4);
+            for entry in tr_rescue_quads.iter().take(2) {
+                jiggle_pool.push(entry.quad);
+            }
+            for &quad in &top_bracket_quads {
+                let already = jiggle_pool
+                    .iter()
+                    .any(|q| (q[1].0 - quad[1].0).hypot(q[1].1 - quad[1].1) < 4.0);
+                if !already {
+                    jiggle_pool.push(quad);
+                }
+            }
+
+            for rescue_quad in jiggle_pool {
                 let (cand_corners, cand_score) = jiggle_rmqr_corners(
                     img,
                     rescue_quad,
@@ -408,8 +437,10 @@ impl RmqrGridLocation {
             if max_possible > 0 { f64::from(final_score) / f64::from(max_possible) } else { 0.0 };
 
         let has_alignments = !get_alignment_positions(region.width).is_empty();
+        // On wide curved symbols (e.g. R15x139 wrapped on a cylinder), planar fitness of
+        // the true corners can be ~20-35% before alignment strips absorb the curvature.
         let pre_strip_min_fitness =
-            if has_alignments { 0.35 } else { MIN_STRUCTURAL_FITNESS_RATIO };
+            if has_alignments { 0.15 } else { MIN_STRUCTURAL_FITNESS_RATIO };
         if fitness_ratio < pre_strip_min_fitness {
             crate::debug_log!(
                 "[rMQR Grid] Rejecting low-fitness region {}x{}: fitness={}/{} ({:.1}% < {:.1}%)",
@@ -421,6 +452,117 @@ impl RmqrGridLocation {
                 pre_strip_min_fitness * 100.0
             );
             return None;
+        }
+
+        let mut perspective = match Perspective::create_f64(&refined_corners_f64, width_f, height_f)
+        {
+            Some(p) => p,
+            None => {
+                crate::debug_log!("[rMQR Grid] Failed to create perspective from refined corners");
+                return None;
+            }
+        };
+
+        let measure_ms = |p: &Perspective| -> f64 {
+            let mapped_finder = p.map_f64(3.5, 3.5);
+            let mapped_sub = p.map_f64(sub_u, sub_v);
+            let pixel_dist = (mapped_sub.0 - mapped_finder.0).hypot(mapped_sub.1 - mapped_finder.1);
+            let module_dist = (sub_u - 3.5).hypot(sub_v - 3.5);
+            if module_dist > 0.0 { pixel_dist / module_dist } else { module_size_est }
+        };
+
+        let mut module_size = measure_ms(&perspective);
+        crate::debug_log!("[rMQR Grid] Measured module size (avg): {:.2}px", module_size);
+
+        // STEP 5: Fit alignment-pattern-anchored piecewise homographies on wide symbols
+        // (W >= 43) to absorb lens distortion, curved surfaces, and long-range drift.
+        let eval_strips_ratio = |strips_cand: &[StripHomography], p: &Perspective| -> f64 {
+            if strips_cand.is_empty() || max_possible <= 0 {
+                return 0.0;
+            }
+            let mesh_score = strip_structural_fitness(
+                img,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                &pattern,
+                multi_sample,
+                |u, v| map_with_strips_or_persp(strips_cand, p, u, v),
+            );
+            f64::from(mesh_score) / f64::from(max_possible)
+        };
+
+        let mut strips = build_alignment_strips(
+            img,
+            region.width,
+            region.height,
+            &perspective,
+            module_size,
+            &pattern,
+            multi_sample,
+        );
+
+        let primary_mesh_ratio = eval_strips_ratio(&strips, &perspective);
+        if primary_mesh_ratio > fitness_ratio {
+            crate::debug_log!(
+                "[rMQR Grid] Alignment mesh improved overall fitness: {:.1}% -> {:.1}%",
+                fitness_ratio * 100.0,
+                primary_mesh_ratio * 100.0
+            );
+            fitness_ratio = primary_mesh_ratio;
+        }
+
+        // On strongly curved wide symbols, planar jiggle can drag TR off the true corner
+        // bracket while chasing a global planar local minimum. Also test alignment meshes
+        // seeded from the top un-jiggled TR-bracket-anchored quads and keep the best mesh.
+        if has_alignments && fitness_ratio < 0.88 && !top_bracket_quads.is_empty() {
+            for cand_quad in top_bracket_quads {
+                let already_close = cand_quad
+                    .iter()
+                    .zip(refined_corners_f64.iter())
+                    .all(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1) < 3.0);
+                if already_close {
+                    continue;
+                }
+                let Some(cand_persp) = Perspective::create_f64(&cand_quad, width_f, height_f)
+                else {
+                    continue;
+                };
+                if !is_valid_symbol_perspective(&cand_persp, width_f, height_f) {
+                    continue;
+                }
+                let cand_ms = measure_ms(&cand_persp);
+                let cand_strips = build_alignment_strips(
+                    img,
+                    region.width,
+                    region.height,
+                    &cand_persp,
+                    cand_ms,
+                    &pattern,
+                    multi_sample,
+                );
+                let cand_ratio = eval_strips_ratio(&cand_strips, &cand_persp);
+                if cand_ratio > fitness_ratio {
+                    crate::debug_log!(
+                        "[rMQR Grid] TR-anchored alignment mesh improved fitness: {:.1}% -> {:.1}%",
+                        fitness_ratio * 100.0,
+                        cand_ratio * 100.0
+                    );
+                    fitness_ratio = cand_ratio;
+                    refined_corners_f64 = cand_quad;
+                    perspective = cand_persp;
+                    module_size = cand_ms;
+                    strips = cand_strips;
+                }
+            }
+        }
+
+        if !strips.is_empty() {
+            refined_corners_f64 = [
+                map_with_strips_or_persp(&strips, &perspective, 0.0, 0.0),
+                map_with_strips_or_persp(&strips, &perspective, width_f, 0.0),
+                map_with_strips_or_persp(&strips, &perspective, width_f, height_f),
+                map_with_strips_or_persp(&strips, &perspective, 0.0, height_f),
+            ];
         }
 
         let refined_corners =
@@ -438,14 +580,6 @@ impl RmqrGridLocation {
             refined_corners[3].y
         );
 
-        let perspective = match Perspective::create_f64(&refined_corners_f64, width_f, height_f) {
-            Some(p) => p,
-            None => {
-                crate::debug_log!("[rMQR Grid] Failed to create perspective from refined corners");
-                return None;
-            }
-        };
-
         let p00 = perspective.map(0.0, 0.0);
         let p_w0 = perspective.map(width_f, 0.0);
         let p_wh = perspective.map(width_f, height_f);
@@ -461,59 +595,6 @@ impl RmqrGridLocation {
             p0h.x,
             p0h.y
         );
-
-        let mapped_finder = perspective.map_f64(3.5, 3.5);
-        let mapped_sub = perspective.map_f64(sub_u, sub_v);
-        let pixel_dist = (mapped_sub.0 - mapped_finder.0).hypot(mapped_sub.1 - mapped_finder.1);
-        let module_dist = (sub_u - 3.5).hypot(sub_v - 3.5);
-        let module_size =
-            if module_dist > 0.0 { pixel_dist / module_dist } else { module_size_est };
-
-        crate::debug_log!("[rMQR Grid] Measured module size (avg): {:.2}px", module_size);
-
-        // STEP 5: Fit alignment-pattern-anchored piecewise homographies on wide symbols
-        // (W >= 43) to absorb lens distortion, curved surfaces, and long-range drift.
-        let strips = build_alignment_strips(
-            img,
-            region.width,
-            region.height,
-            &perspective,
-            module_size,
-            &pattern,
-            multi_sample,
-        );
-
-        if !strips.is_empty() && max_possible > 0 {
-            let mesh_score = strip_structural_fitness(
-                img,
-                f64::NEG_INFINITY,
-                f64::INFINITY,
-                &pattern,
-                multi_sample,
-                |u, v| {
-                    for strip in &strips {
-                        if u >= strip.col_start && u <= strip.col_end {
-                            return strip.map(u, v);
-                        }
-                    }
-                    if u < 0.0
-                        && let Some(first) = strips.first()
-                    {
-                        return first.map(u, v);
-                    }
-                    strips.last().map_or_else(|| perspective.map_f64(u, v), |last| last.map(u, v))
-                },
-            );
-            let mesh_ratio = f64::from(mesh_score) / f64::from(max_possible);
-            if mesh_ratio > fitness_ratio {
-                crate::debug_log!(
-                    "[rMQR Grid] Alignment mesh improved overall fitness: {:.1}% -> {:.1}%",
-                    fitness_ratio * 100.0,
-                    mesh_ratio * 100.0
-                );
-                fitness_ratio = mesh_ratio;
-            }
-        }
 
         if fitness_ratio < MIN_STRUCTURAL_FITNESS_RATIO {
             crate::debug_log!(
@@ -699,11 +780,11 @@ where
     );
 
     // If the nominal window/scale didn't yield a high-confidence hit (e.g., strong
-    // left/right perspective foreshortening on a wide symbol where the initial finder
-    // homography was damped), widen both the search window and local scale range.
+    // left/right perspective or cylindrical foreshortening on a wide symbol where the
+    // initial finder homography was damped), widen both the search window and local scale range.
     if best_score < SUB_FINDER_HIGH_CONFIDENCE {
-        let wide_bounds = make_bounds((symbol_width as f64 * 0.30).max(12.0));
-        for scale in [1.0, 0.70, 0.85, 1.20, 1.40] {
+        let wide_bounds = make_bounds((symbol_width as f64 * 0.50).max(16.0));
+        for scale in [1.0, 0.70, 0.85, 1.20, 1.40, 1.60] {
             run_pass(
                 wide_bounds,
                 scale,
@@ -1492,12 +1573,47 @@ where
 // ALIGNMENT-PATTERN-ANCHORED PIECEWISE HOMOGRAPHY
 // ============================================================================
 
+#[inline]
+fn map_with_strips_or_persp(
+    strips: &[StripHomography],
+    persp: &Perspective,
+    u: f64,
+    v: f64,
+) -> (f64, f64) {
+    if !strips.is_empty() {
+        for strip in strips {
+            if u >= strip.col_start && u <= strip.col_end {
+                return strip.map(u, v);
+            }
+        }
+        if u < 0.0
+            && let Some(first) = strips.first()
+        {
+            return first.map(u, v);
+        }
+        if let Some(last) = strips.last() {
+            return last.map(u, v);
+        }
+    }
+    persp.map_f64(u, v)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AlignmentCandidate {
+    score: f64,
+    du: f64,
+    dv: f64,
+    pt: (f64, f64),
+    u_vec: (f64, f64),
+    v_vec: (f64, f64),
+}
+
 /// Build piecewise strip homographies anchored on detected top/bottom 3x3 alignment
 /// pattern pairs along wide rMQR symbols (`W >= 43`).
 ///
 /// Each strip `[u_k, u_{k+1}]` gets its own local 4-point homography only when its
 /// structural fitness matches or improves upon the global `perspective`, absorbing
-/// barrel lens distortion and curved surfaces while remaining strictly non-regressing.
+/// barrel lens distortion and cylindrical curvature while remaining strictly non-regressing.
 fn build_alignment_strips<S>(
     img: &PreparedImage<S>,
     width: usize,
@@ -1527,16 +1643,49 @@ where
     // Collect verified control ribs: (u_col_center, top_anchor, bot_anchor)
     type ControlRib = (f64, (f64, f64), (f64, f64));
     let mut ribs: Vec<ControlRib> = Vec::with_capacity(align_cols.len() + 2);
-    ribs.push((0.0, global_persp.map_f64(0.0, v_top), global_persp.map_f64(0.0, v_bot)));
+    let left_t = global_persp.map_f64(0.0, v_top);
+    let left_b = global_persp.map_f64(0.0, v_bot);
+    ribs.push((0.0, left_t, left_b));
+
+    let right_t_init = global_persp.map_f64(width_f, v_top);
+    let sym_axis = {
+        let dx = right_t_init.0 - left_t.0;
+        let dy = right_t_init.1 - left_t.1;
+        let len = dx.hypot(dy);
+        if len > f64::EPSILON { (dx / len, dy / len) } else { (1.0, 0.0) }
+    };
 
     let mut verified_align_pairs = 0usize;
+    let mut prev_proj = left_t.0 * sym_axis.0 + left_t.1 * sym_axis.1;
+
     for &cx in align_cols {
         let u_c = cx as f64 + 0.5;
-        let top_found = find_alignment_pattern_center(img, global_persp, u_c, v_top, true);
-        let bot_found = find_alignment_pattern_center(img, global_persp, u_c, v_bot, false);
-        if let (Some(t_pt), Some(b_pt)) = (top_found, bot_found) {
-            ribs.push((u_c, t_pt, b_pt));
-            verified_align_pairs += 1;
+        let top_cands =
+            find_alignment_pattern_candidates(img, global_persp, u_c, v_top, true, width);
+        let bot_cands =
+            find_alignment_pattern_candidates(img, global_persp, u_c, v_bot, false, width);
+
+        if let Some((t_cand, b_cand)) = select_best_alignment_pair(&top_cands, &bot_cands, v_span) {
+            let t_pt = find_white_centroid_oriented(
+                img,
+                t_cand.pt.0,
+                t_cand.pt.1,
+                t_cand.u_vec,
+                t_cand.v_vec,
+            );
+            let b_pt = find_white_centroid_oriented(
+                img,
+                b_cand.pt.0,
+                b_cand.pt.1,
+                b_cand.u_vec,
+                b_cand.v_vec,
+            );
+            let cur_proj = t_pt.0 * sym_axis.0 + t_pt.1 * sym_axis.1;
+            if cur_proj > prev_proj + module_size * 4.0 {
+                ribs.push((u_c, t_pt, b_pt));
+                prev_proj = cur_proj;
+                verified_align_pairs += 1;
+            }
         }
     }
 
@@ -1550,18 +1699,63 @@ where
         global_persp.map_f64(width_f, v_bot),
     ));
 
-    let mut strips = Vec::with_capacity(ribs.len().saturating_sub(1));
+    let num_strips = ribs.len().saturating_sub(1);
+    let mut strips = Vec::with_capacity(num_strips);
     let mut improved_count = 0usize;
 
-    for pair in ribs.windows(2) {
+    for (strip_idx, pair) in ribs.windows(2).enumerate() {
         let [left_rib, right_rib] = pair else {
             continue;
         };
-        let (u0, t0, b0) = *left_rib;
-        let (u1, t1, b1) = *right_rib;
+        let (u0, t0, mut b0) = *left_rib;
+        let (u1, mut t1, mut b1) = *right_rib;
         let u_span = u1 - u0;
         if u_span <= 1.0 {
             continue;
+        }
+
+        // Refine outer end-ribs locally on the first and last short strips so residual
+        // BL/TR/BR corner drift (e.g. from finder extrapolation) does not degrade edge strips.
+        let max_anchor_shift = (module_size * 1.2).max(4.0);
+        if strip_idx == 0 {
+            b0 = refine_strip_anchor(
+                img,
+                [t0, t1, b1, b0],
+                StripCorner::BottomLeft,
+                u0,
+                u1,
+                v_top,
+                v_span,
+                max_anchor_shift,
+                pattern,
+                multi_sample,
+            );
+        }
+        if strip_idx + 1 == num_strips {
+            t1 = refine_strip_anchor(
+                img,
+                [t0, t1, b1, b0],
+                StripCorner::TopRight,
+                u0,
+                u1,
+                v_top,
+                v_span,
+                max_anchor_shift,
+                pattern,
+                multi_sample,
+            );
+            b1 = refine_strip_anchor(
+                img,
+                [t0, t1, b1, b0],
+                StripCorner::BottomRight,
+                u0,
+                u1,
+                v_top,
+                v_span,
+                max_anchor_shift,
+                pattern,
+                multi_sample,
+            );
         }
 
         let local_opt = Perspective::create_f64(&[t0, t1, b1, b0], u_span, v_span);
@@ -1611,6 +1805,124 @@ where
     strips
 }
 
+#[derive(Debug, Clone, Copy)]
+enum StripCorner {
+    TopRight,
+    BottomRight,
+    BottomLeft,
+}
+
+impl StripCorner {
+    #[inline]
+    fn get(self, quad: &[(f64, f64); 4]) -> (f64, f64) {
+        match self {
+            Self::TopRight => quad[1],
+            Self::BottomRight => quad[2],
+            Self::BottomLeft => quad[3],
+        }
+    }
+
+    #[inline]
+    fn set(self, quad: &mut [(f64, f64); 4], pt: (f64, f64)) {
+        match self {
+            Self::TopRight => quad[1] = pt,
+            Self::BottomRight => quad[2] = pt,
+            Self::BottomLeft => quad[3] = pt,
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal coordinate-descent refiner for a single outer strip anchor point"
+)]
+fn refine_strip_anchor<S>(
+    img: &PreparedImage<S>,
+    mut quad: [(f64, f64); 4],
+    corner: StripCorner,
+    u0: f64,
+    u1: f64,
+    v_top: f64,
+    v_span: f64,
+    max_shift: f64,
+    pattern: &[PatternCell],
+    multi_sample: bool,
+) -> (f64, f64)
+where
+    S: ImageBuffer,
+{
+    let u_span = u1 - u0;
+    let initial = corner.get(&quad);
+    let eval = |q: &[(f64, f64); 4]| -> Option<i32> {
+        let p = Perspective::create_f64(q, u_span, v_span)?;
+        let strip = StripHomography { col_start: u0, col_end: u1, v_top, perspective: p };
+        Some(strip_structural_fitness(img, u0, u1, pattern, multi_sample, |u, v| strip.map(u, v)))
+    };
+
+    let Some(mut best_score) = eval(&quad) else {
+        return initial;
+    };
+
+    for step in [2.0f64, 1.0, 0.5] {
+        for _ in 0..3 {
+            let mut improved = false;
+            let orig = corner.get(&quad);
+            for (dx, dy) in [(-step, 0.0), (step, 0.0), (0.0, -step), (0.0, step)] {
+                let next = (orig.0 + dx, orig.1 + dy);
+                if (next.0 - initial.0).hypot(next.1 - initial.1) > max_shift {
+                    continue;
+                }
+                corner.set(&mut quad, next);
+                if let Some(s) = eval(&quad)
+                    && s > best_score
+                {
+                    best_score = s;
+                    improved = true;
+                    break;
+                }
+            }
+            if !improved {
+                corner.set(&mut quad, orig);
+                break;
+            }
+        }
+    }
+
+    corner.get(&quad)
+}
+
+fn select_best_alignment_pair(
+    top_cands: &[AlignmentCandidate],
+    bot_cands: &[AlignmentCandidate],
+    v_span: f64,
+) -> Option<(AlignmentCandidate, AlignmentCandidate)> {
+    let mut best: Option<(f64, AlignmentCandidate, AlignmentCandidate)> = None;
+
+    for &top in top_cands {
+        for &bot in bot_cands {
+            let du_diff = (top.du - bot.du).abs();
+            if du_diff > 2.5 {
+                continue;
+            }
+            let h_ratio = (v_span + bot.dv - top.dv) / v_span;
+            if !(0.55..=1.55).contains(&h_ratio) {
+                continue;
+            }
+            // Prefer strong 3x3 ring + flanking timing matches whose top and bottom
+            // horizontal shifts agree (as enforced by cylindrical projection).
+            let pair_score = top.score + bot.score
+                - 0.65 * du_diff
+                - 0.06 * (top.du.abs() + bot.du.abs())
+                - 0.06 * (top.dv.abs() + bot.dv.abs());
+            if best.as_ref().is_none_or(|b| pair_score > b.0) {
+                best = Some((pair_score, top, bot));
+            }
+        }
+    }
+
+    best.map(|(_, t, b)| (t, b))
+}
+
 fn strip_structural_fitness<S, F>(
     img: &PreparedImage<S>,
     u_start: f64,
@@ -1650,15 +1962,17 @@ where
     score
 }
 
-/// Locate a 3x3 hollow alignment pattern centered near `(u_c, v_c)` (white center,
-/// 8-connected black border ring, and outer quiet-zone white pixel beyond row 0 or H-1).
-fn find_alignment_pattern_center<S>(
+/// Locate candidate 3x3 hollow alignment patterns near `(u_c, v_c)`, verifying
+/// the white center, 8-connected black border ring, outer quiet zone, and flanking
+/// timing pattern along row `0` (top) or `H - 1` (bottom).
+fn find_alignment_pattern_candidates<S>(
     img: &PreparedImage<S>,
     persp: &Perspective,
     u_c: f64,
     v_c: f64,
     is_top: bool,
-) -> Option<(f64, f64)>
+    symbol_width: usize,
+) -> Vec<AlignmentCandidate>
 where
     S: ImageBuffer,
 {
@@ -1672,6 +1986,9 @@ where
         (0.0, 1.0),
         (1.0, 1.0),
     ];
+    // Flanking timing modules on the outer symbol edge (row 0 or row H-1)
+    const FLANK_TIMING: [(f64, bool); 6] =
+        [(-4.0, false), (-3.0, true), (-2.0, false), (2.0, false), (3.0, true), (4.0, false)];
 
     let est = persp.map_f64(u_c, v_c);
     let pu = persp.map_f64(u_c + 1.0, v_c);
@@ -1680,45 +1997,44 @@ where
     let v_vec = (pv.0 - est.0, pv.1 - est.1);
     let local_ms = (u_vec.0.hypot(u_vec.1) + v_vec.0.hypot(v_vec.1)) * 0.5;
     if local_ms < 2.0 {
-        return None;
+        return Vec::new();
     }
 
     let img_w = img.width() as f64;
     let img_h = img.height() as f64;
     let qz_dv = if is_top { -2.0 } else { 2.0 };
+    let edge_dv = if is_top { -1.0 } else { 1.0 };
 
-    let mut best_score = 0.0f64;
-    let mut best_pt = est;
-    let mut best_dist2 = f64::INFINITY;
+    // Cylindrical curvature shifts interior alignment columns horizontally by up to
+    // ~5.5% of the symbol width relative to a global planar homography.
+    let max_du_steps = round_to_i32((symbol_width as f64 * 0.055).clamp(2.5, 7.5) * 4.0);
+    let max_dv_steps = 16i32; // +/- 4.0 modules vertically
 
-    // Search +/- 3.0 modules vertically (to track curved/bowed wide labels)
-    // and +/- 2.0 modules horizontally around predicted center in 0.25-module steps.
-    for iv in -12i32..=12i32 {
+    let sample_is_black = |x: f64, y: f64| -> Option<bool> {
+        if x < 0.0 || y < 0.0 || x >= img_w || y >= img_h {
+            return None;
+        }
+        Some(img.get_pixel_byte(trunc_to_usize(x), trunc_to_usize(y)) != 0)
+    };
+
+    let mut raw_hits: Vec<AlignmentCandidate> = Vec::new();
+
+    for iv in -max_dv_steps..=max_dv_steps {
         let dv = f64::from(iv) * 0.25;
-        for iu in -8i32..=8i32 {
+        for iu in -max_du_steps..=max_du_steps {
             let du = f64::from(iu) * 0.25;
             let cx = est.0 + du * u_vec.0 + dv * v_vec.0;
             let cy = est.1 + du * u_vec.1 + dv * v_vec.1;
 
             // Fast-fail: alignment center module must be WHITE
-            if cx < 0.0
-                || cy < 0.0
-                || cx >= img_w
-                || cy >= img_h
-                || img.get_pixel_byte(trunc_to_usize(cx), trunc_to_usize(cy)) != 0
-            {
+            if sample_is_black(cx, cy) != Some(false) {
                 continue;
             }
 
             // Outer quiet-zone guard immediately outside row 0 / H-1 must be WHITE
             let qx = cx + qz_dv * v_vec.0;
             let qy = cy + qz_dv * v_vec.1;
-            if qx >= 0.0
-                && qy >= 0.0
-                && qx < img_w
-                && qy < img_h
-                && img.get_pixel_byte(trunc_to_usize(qx), trunc_to_usize(qy)) != 0
-            {
+            if sample_is_black(qx, qy) == Some(true) {
                 continue;
             }
 
@@ -1727,12 +2043,7 @@ where
             for &(ru, rv) in &RING {
                 let rx = cx + ru * u_vec.0 + rv * v_vec.0;
                 let ry = cy + ru * u_vec.1 + rv * v_vec.1;
-                if rx >= 0.0
-                    && ry >= 0.0
-                    && rx < img_w
-                    && ry < img_h
-                    && img.get_pixel_byte(trunc_to_usize(rx), trunc_to_usize(ry)) != 0
-                {
+                if sample_is_black(rx, ry) == Some(true) {
                     ring_hits += 1;
                 }
             }
@@ -1740,25 +2051,54 @@ where
                 continue;
             }
 
-            let score = f64::from(ring_hits) / 8.0;
-            let dist2 = du * du + dv * dv;
-            if score > best_score + 1e-6
-                || ((score - best_score).abs() <= 1e-6 && dist2 < best_dist2)
-            {
-                best_score = score;
-                best_pt = (cx, cy);
-                best_dist2 = dist2;
+            // Verify flanking white quiet zone and flanking alternating timing pattern
+            let mut qz_white = 1u32;
+            for ru in [-1.0f64, 1.0] {
+                let x = cx + ru * u_vec.0 + qz_dv * v_vec.0;
+                let y = cy + ru * u_vec.1 + qz_dv * v_vec.1;
+                if sample_is_black(x, y) != Some(true) {
+                    qz_white += 1;
+                }
             }
+            if qz_white < 2 {
+                continue;
+            }
+
+            let mut timing_hits = 0u32;
+            for &(tu, expect_black) in &FLANK_TIMING {
+                let tx = cx + tu * u_vec.0 + edge_dv * v_vec.0;
+                let ty = cy + tu * u_vec.1 + edge_dv * v_vec.1;
+                if sample_is_black(tx, ty) == Some(expect_black) {
+                    timing_hits += 1;
+                }
+            }
+
+            let score =
+                f64::from(ring_hits) * 1.5 + f64::from(timing_hits) * 1.25 + f64::from(qz_white);
+            raw_hits.push(AlignmentCandidate { score, du, dv, pt: (cx, cy), u_vec, v_vec });
         }
     }
 
-    if best_score < 0.875 {
-        return None;
+    raw_hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| (a.du * a.du + a.dv * a.dv).total_cmp(&(b.du * b.du + b.dv * b.dv)))
+    });
+
+    // Non-maximum suppression keeping up to 8 distinct alignment pattern peaks
+    let mut selected: Vec<AlignmentCandidate> = Vec::with_capacity(8);
+    for cand in raw_hits {
+        let too_close = selected.iter().any(|s| (cand.du - s.du).hypot(cand.dv - s.dv) < 1.5);
+        if too_close {
+            continue;
+        }
+        selected.push(cand);
+        if selected.len() >= 8 {
+            break;
+        }
     }
 
-    let refined = find_white_centroid_oriented(img, best_pt.0, best_pt.1, u_vec, v_vec);
-    let disp = (refined.0 - est.0).hypot(refined.1 - est.1);
-    if disp <= local_ms * 2.2 { Some(refined) } else { None }
+    selected
 }
 
 /// Compute the sub-pixel centroid of the white 1x1 center module of a 3x3 alignment

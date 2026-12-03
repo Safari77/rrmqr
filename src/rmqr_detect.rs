@@ -395,13 +395,65 @@ where
             false
         };
 
-        let matched = push_match(proj_bits, if proj_persp.is_some() { "proj" } else { "linear" });
+        let mut matched =
+            push_match(proj_bits, if proj_persp.is_some() { "proj" } else { "linear" });
 
         // If projective sampling found no match, also check linear extrapolation
         if proj_persp.is_some() && !matched {
             let (lin_bits, _, _) = sample_bits(false);
             if lin_bits != proj_bits {
-                push_match(lin_bits, "linear-fallback");
+                matched = push_match(lin_bits, "linear-fallback");
+            }
+        }
+
+        // Under heavy blur or ink gain, the 7x7 finder outer corners expand slightly,
+        // overestimating `(ux, uy)` and shifting the adjacent format columns (8..11)
+        // by ~0.3-0.5 modules. When the separator column (col 7) is predominantly white,
+        // retry with small scale/offset adjustments and 5-point majority voting.
+        if !matched {
+            let sep_white = (1..6)
+                .filter(|&row| {
+                    let tx = 7.5;
+                    let ty = row as f64 + 0.5;
+                    let px = origin_x + tx * ux + ty * vx;
+                    let py = origin_y + tx * uy + ty * vy;
+                    get_pixel_safe(img, px, py) == 0
+                })
+                .count();
+
+            if sep_white >= 3 {
+                const OFFSETS_5: [(f64, f64); 5] =
+                    [(0.0, 0.0), (-0.20, 0.0), (0.20, 0.0), (0.0, -0.20), (0.0, 0.20)];
+                let mut best_fallback: Option<(u32, u32)> = None; // (hamming, raw_bits)
+
+                for &u_scale in &[0.94f64, 1.0, 1.06, 0.88, 1.12] {
+                    for &du_off in &[-0.35f64, 0.0, 0.35] {
+                        for &dv_off in &[-0.35f64, 0.0, 0.35] {
+                            let mut bits = 0u32;
+                            for &(col, row) in &PROBE_SEQUENCE {
+                                let tx = (col as f64 + 0.5) * u_scale + du_off;
+                                let ty = (row as f64 + 0.5) + dv_off;
+                                let mut dark = 0u32;
+                                for &(ou, ov) in &OFFSETS_5 {
+                                    let px = origin_x + (tx + ou) * ux + (ty + ov) * vx;
+                                    let py = origin_y + (tx + ou) * uy + (ty + ov) * vy;
+                                    dark += get_pixel_safe(img, px, py);
+                                }
+                                bits = (bits << 1) | u32::from(dark >= 3);
+                            }
+                            if let Some(corrected) = correct_rmqr_format_pattern(bits, false) {
+                                let hamming = (bits ^ corrected).count_ones();
+                                if hamming <= 2 && best_fallback.is_none_or(|(h, _)| hamming < h) {
+                                    best_fallback = Some((hamming, bits));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some((_, best_bits)) = best_fallback {
+                    push_match(best_bits, "shifted-fallback");
+                }
             }
         }
     }
