@@ -206,15 +206,19 @@ impl RmqrGridLocation {
 
         let found_sub = search_for_sub_finder_center(
             img,
-            finder_outer[0],
-            (sub_est_x, sub_est_y),
-            affine_sub,
-            (sub_ux, sub_uy),
-            (sub_vx, sub_vy),
-            region.width,
+            &SubFinderSearchParams {
+                finder_origin: finder_outer[0],
+                est: (sub_est_x, sub_est_y),
+                affine_est: affine_sub,
+                sub_u: (sub_ux, sub_uy),
+                sub_v: (sub_vx, sub_vy),
+                finder_u: (finder_ux, finder_uy),
+                finder_v: (finder_vx, finder_vy),
+                symbol_width: region.width,
+            },
         );
 
-        let actual_sub_center = found_sub.map_or((sub_est_x, sub_est_y), |(pt, _)| pt);
+        let actual_sub_center = found_sub.map_or((sub_est_x, sub_est_y), |m| m.center);
         crate::debug_log!(
             "[rMQR Grid] Actual sub-finder center: ({:.1}, {:.1}) (matched={})",
             actual_sub_center.0,
@@ -231,7 +235,8 @@ impl RmqrGridLocation {
         let mut candidates: Vec<[(f64, f64); 4]> = Vec::with_capacity(8);
         candidates.push(init_corners);
 
-        if let Some((sub_center, sub_scale)) = found_sub {
+        if let Some(sub_match) = found_sub {
+            let sub_center = sub_match.center;
             // Hypothesis A: Exact 4-point projective homography through F0, F1, F3 and sub-finder S.
             if let Some(proj_corners) = corners_from_three_and_sub(
                 finder_outer[0],
@@ -264,10 +269,10 @@ impl RmqrGridLocation {
             ]);
 
             // Hypothesis D: Estimate TR directly from the sub-finder by stepping up the right
-            // edge using the local Jacobian axes scaled by `sub_scale`, then solve from (TL, TR, BL, S).
+            // edge using the matched local axes, then solve from (TL, TR, BL, S).
             let tr_from_sub = (
-                sub_center.0 + 2.5 * sub_ux * sub_scale - sub_v * sub_vx * sub_scale,
-                sub_center.1 + 2.5 * sub_uy * sub_scale - sub_v * sub_vy * sub_scale,
+                sub_center.0 + 2.5 * sub_match.u_vec.0 - sub_v * sub_match.v_vec.0,
+                sub_center.1 + 2.5 * sub_match.u_vec.1 - sub_v * sub_match.v_vec.1,
             );
             if let Some(quad) = corners_from_three_and_sub(
                 init_corners[0],
@@ -312,12 +317,13 @@ impl RmqrGridLocation {
             quad: [(f64, f64); 4],
         }
         let mut tr_rescue_quads: Vec<TrRescueQuad> = Vec::new();
-        if let Some((sub_center, sub_scale)) = found_sub
+        if let Some(sub_match) = found_sub
             && max_possible > 0
             && f64::from(best_fitness) < f64::from(max_possible) * 0.92
         {
-            let right_u = (sub_ux * sub_scale, sub_uy * sub_scale);
-            let right_v = (sub_vx * sub_scale, sub_vy * sub_scale);
+            let sub_center = sub_match.center;
+            let right_u = sub_match.u_vec;
+            let right_v = sub_match.v_vec;
             let tr_from_sub = (
                 sub_center.0 + 2.5 * right_u.0 - sub_v * right_v.0,
                 sub_center.1 + 2.5 * right_u.1 - sub_v * right_v.1,
@@ -684,77 +690,117 @@ impl RmqrGridLocation {
 // PATTERN-FOLLOWING HELPER FUNCTIONS
 // ============================================================================
 
-/// Search for the actual sub-finder center using orientation-, shear-, and
-/// perspective-aware local basis vectors with a multi-scale fallback.
-/// Returns `Some(((cx, cy), matched_scale))` on match.
-fn search_for_sub_finder_center<S>(
-    img: &PreparedImage<S>,
+/// Inputs for searching the 5x5 sub-finder near the bottom-right of an rMQR symbol.
+struct SubFinderSearchParams {
     finder_origin: (f64, f64),
     est: (f64, f64),
     affine_est: (f64, f64),
+    sub_u: (f64, f64),
+    sub_v: (f64, f64),
+    finder_u: (f64, f64),
+    finder_v: (f64, f64),
+    symbol_width: usize,
+}
+
+/// Matched sub-finder center together with the scaled local `(u, v)` basis that matched it.
+#[derive(Debug, Clone, Copy)]
+struct SubFinderMatch {
+    center: (f64, f64),
     u_vec: (f64, f64),
     v_vec: (f64, f64),
-    symbol_width: usize,
-) -> Option<((f64, f64), f64)>
+}
+
+/// Search for the actual sub-finder center using orientation-, shear-, and
+/// perspective-aware local basis vectors with a multi-scale and un-twisted
+/// finder-basis fallback.
+fn search_for_sub_finder_center<S>(
+    img: &PreparedImage<S>,
+    params: &SubFinderSearchParams,
+) -> Option<SubFinderMatch>
 where
     S: ImageBuffer,
 {
-    let local_ms = (u_vec.0.hypot(u_vec.1) + v_vec.0.hypot(v_vec.1)) * 0.5;
-    if local_ms <= f64::EPSILON {
+    let local_ms =
+        (params.sub_u.0.hypot(params.sub_u.1) + params.sub_v.0.hypot(params.sub_v.1)) * 0.5;
+    let finder_ms = (params.finder_u.0.hypot(params.finder_u.1)
+        + params.finder_v.0.hypot(params.finder_v.1))
+        * 0.5;
+    if local_ms <= f64::EPSILON || finder_ms <= f64::EPSILON {
         return None;
     }
 
     // Vector from main finder TL to nominal sub-finder estimate; used to reject
     // mid-symbol data-area false matches closer than 58% of the expected symbol span.
-    let span_x = est.0 - finder_origin.0;
-    let span_y = est.1 - finder_origin.1;
+    let span_x = params.est.0 - params.finder_origin.0;
+    let span_y = params.est.1 - params.finder_origin.1;
     let span_len2 = span_x * span_x + span_y * span_y;
-
-    // Stepping by 1/4 local module size guarantees landing inside the center dot.
-    let search_step = (local_ms / 4.0).max(0.5);
 
     let max_x = (img.width() as f64 - 1.0).max(0.0);
     let max_y = (img.height() as f64 - 1.0).max(0.0);
+    let bound_ms = local_ms.max(finder_ms);
 
     let make_bounds = |range_mods: f64| -> (f64, f64, f64, f64) {
-        let search_range = local_ms * range_mods;
-        let bridge_margin = local_ms * 3.0;
-        let sx = (est.0 - search_range).min(affine_est.0 - bridge_margin).clamp(0.0, max_x);
-        let sy = (est.1 - search_range).min(affine_est.1 - bridge_margin).clamp(0.0, max_y);
-        let ex = (est.0 + search_range).max(affine_est.0 + bridge_margin).clamp(0.0, max_x);
-        let ey = (est.1 + search_range).max(affine_est.1 + bridge_margin).clamp(0.0, max_y);
+        let search_range = bound_ms * range_mods;
+        let bridge_margin = bound_ms * 3.0;
+        let sx = (params.est.0 - search_range)
+            .min(params.affine_est.0 - bridge_margin)
+            .clamp(0.0, max_x);
+        let sy = (params.est.1 - search_range)
+            .min(params.affine_est.1 - bridge_margin)
+            .clamp(0.0, max_y);
+        let ex = (params.est.0 + search_range)
+            .max(params.affine_est.0 + bridge_margin)
+            .clamp(0.0, max_x);
+        let ey = (params.est.1 + search_range)
+            .max(params.affine_est.1 + bridge_margin)
+            .clamp(0.0, max_y);
         (sx, sy, ex, ey)
     };
 
-    let (start_x, start_y, end_x, end_y) =
-        make_bounds((symbol_width as f64 * 0.12).max(SUB_FINDER_SEARCH_RANGE_MODULES));
+    let nominal_bounds =
+        make_bounds((params.symbol_width as f64 * 0.12).max(SUB_FINDER_SEARCH_RANGE_MODULES));
 
     crate::debug_log!(
         "[rMQR Grid] Sub-finder search: range=({:.0},{:.0}) to ({:.0},{:.0}), step={:.1}",
-        start_x,
-        start_y,
-        end_x,
-        end_y,
-        search_step
+        nominal_bounds.0,
+        nominal_bounds.1,
+        nominal_bounds.2,
+        nominal_bounds.3,
+        (local_ms / 4.0).max(0.5)
     );
 
-    let mut best_x = est.0;
-    let mut best_y = est.1;
-    let mut best_score = 0.0;
-    let mut best_scale = 1.0;
-    let mut candidates_found = 0usize;
+    struct BestSubHit {
+        x: f64,
+        y: f64,
+        score: f64,
+        scale: f64,
+        u_vec: (f64, f64),
+        v_vec: (f64, f64),
+        candidates_found: usize,
+    }
+
+    let mut best = BestSubHit {
+        x: params.est.0,
+        y: params.est.1,
+        score: 0.0,
+        scale: 1.0,
+        u_vec: params.sub_u,
+        v_vec: params.sub_v,
+        candidates_found: 0,
+    };
 
     let run_pass = |bounds: (f64, f64, f64, f64),
+                    basis_u: (f64, f64),
+                    basis_v: (f64, f64),
                     scale: f64,
-                    best_score: &mut f64,
-                    best_x: &mut f64,
-                    best_y: &mut f64,
-                    best_scale: &mut f64,
-                    candidates_found: &mut usize| {
+                    best: &mut BestSubHit| {
         let (sx, sy, ex, ey) = bounds;
-        let su = (u_vec.0 * scale, u_vec.1 * scale);
-        let sv = (v_vec.0 * scale, v_vec.1 * scale);
-        let scaled_ms = local_ms * scale;
+        let su = (basis_u.0 * scale, basis_u.1 * scale);
+        let sv = (basis_v.0 * scale, basis_v.1 * scale);
+        let scaled_ms = (su.0.hypot(su.1) + sv.0.hypot(sv.1)) * 0.5;
+        if scaled_ms <= f64::EPSILON {
+            return;
+        }
         let step = (scaled_ms / 4.0).max(0.5);
 
         let mut y = sy;
@@ -762,9 +808,11 @@ where
             let mut x = sx;
             while x <= ex {
                 if span_len2 > f64::EPSILON {
-                    let proj = ((x - finder_origin.0) * span_x + (y - finder_origin.1) * span_y)
-                        / span_len2;
-                    if proj < 0.58 {
+                    let dx = x - params.finder_origin.0;
+                    let dy = y - params.finder_origin.1;
+                    let proj = (dx * span_x + dy * span_y) / span_len2;
+                    let perp = (dx * -span_y + dy * span_x) / span_len2;
+                    if proj < 0.58 || proj > 1.85 || perp.abs() > 0.40 {
                         x += step;
                         continue;
                     }
@@ -772,13 +820,15 @@ where
                 if is_pixel_black(img, x, y) {
                     let score = score_sub_finder_fast(img, x, y, su, sv, scaled_ms);
                     if score > 0.5 {
-                        *candidates_found += 1;
+                        best.candidates_found += 1;
                     }
-                    if score > *best_score {
-                        *best_score = score;
-                        *best_x = x;
-                        *best_y = y;
-                        *best_scale = scale;
+                    if score > best.score {
+                        best.score = score;
+                        best.x = x;
+                        best.y = y;
+                        best.scale = scale;
+                        best.u_vec = su;
+                        best.v_vec = sv;
                     }
                 }
                 x += step;
@@ -787,64 +837,99 @@ where
         }
     };
 
-    run_pass(
-        (start_x, start_y, end_x, end_y),
-        1.0,
-        &mut best_score,
-        &mut best_x,
-        &mut best_y,
-        &mut best_scale,
-        &mut candidates_found,
-    );
+    run_pass(nominal_bounds, params.sub_u, params.sub_v, 1.0, &mut best);
 
-    // If the nominal window/scale didn't yield a high-confidence hit (e.g., strong
-    // left/right perspective or cylindrical foreshortening on a wide symbol where the
-    // initial finder homography was damped), widen both the search window and local scale range.
-    if best_score < SUB_FINDER_HIGH_CONFIDENCE {
-        let wide_bounds = make_bounds((symbol_width as f64 * 0.50).max(16.0));
-        for scale in [1.0, 0.70, 0.85, 1.20, 1.40, 1.60] {
-            run_pass(
-                wide_bounds,
-                scale,
-                &mut best_score,
-                &mut best_x,
-                &mut best_y,
-                &mut best_scale,
-                &mut candidates_found,
-            );
-            if best_score >= 0.96 {
-                break;
+    // On wide symbols (up to 139 modules), small quantization noise in the 7x7 finder's
+    // vertical projective term `h` amplifies by `h * width` in `∂P/∂v`, twisting `sub_v`
+    // by 20-35° relative to `finder_v`. Detect large twist so we always evaluate the
+    // un-twisted main-finder basis as well.
+    let sub_v_len = params.sub_v.0.hypot(params.sub_v.1);
+    let fnd_v_len = params.finder_v.0.hypot(params.finder_v.1);
+    let basis_twisted = if sub_v_len > f64::EPSILON && fnd_v_len > f64::EPSILON {
+        let cos_v = (params.sub_v.0 * params.finder_v.0 + params.sub_v.1 * params.finder_v.1)
+            / (sub_v_len * fnd_v_len);
+        cos_v < 0.96
+    } else {
+        false
+    };
+
+    let fnd_u_len = params.finder_u.0.hypot(params.finder_u.1);
+    let foreshortened_u = fnd_u_len > f64::EPSILON && fnd_u_len < fnd_v_len * 0.85;
+
+    if basis_twisted && best.score < 0.92 {
+        // Fast single-scale check in the nominal window with the un-twisted finder basis.
+        run_pass(nominal_bounds, params.finder_u, params.finder_v, 1.0, &mut best);
+    }
+
+    // If still below high confidence (or the main finder is horizontally foreshortened,
+    // meaning the far right sub-finder likely lies beyond the damped nominal window),
+    // widen both the search window and local scale range.
+    let wide_trigger = if foreshortened_u { 0.94 } else { SUB_FINDER_HIGH_CONFIDENCE };
+    if best.score < wide_trigger {
+        let wide_bounds = make_bounds((params.symbol_width as f64 * 0.55).max(16.0));
+        // When the main finder is heavily foreshortened along `u` relative to `v`
+        // (e.g. yaw +30° on a curved cylinder where the left end slopes away while
+        // the right sub-finder faces the camera nearly squarely), uniform scaling
+        // of `(finder_u, finder_v)` locks in the left-end squished aspect ratio.
+        // Try an equalized-aspect basis matching `|finder_v|` first.
+        if foreshortened_u {
+            let ratio = fnd_v_len / fnd_u_len;
+            let eq_u = (params.finder_u.0 * ratio, params.finder_u.1 * ratio);
+            for scale in [1.0, 1.20, 0.85, 1.40] {
+                run_pass(wide_bounds, eq_u, params.finder_v, scale, &mut best);
+                if best.score >= 0.96 {
+                    break;
+                }
+            }
+        }
+        if best.score < SUB_FINDER_HIGH_CONFIDENCE {
+            let (primary_u, primary_v) = if basis_twisted {
+                (params.finder_u, params.finder_v)
+            } else {
+                (params.sub_u, params.sub_v)
+            };
+            for scale in [1.0, 0.70, 0.85, 1.20, 1.40, 1.60] {
+                run_pass(wide_bounds, primary_u, primary_v, scale, &mut best);
+                if best.score >= 0.96 {
+                    break;
+                }
+            }
+            if basis_twisted && best.score < SUB_FINDER_ACCEPTANCE_THRESHOLD {
+                for scale in [1.0, 0.70, 0.85, 1.20, 1.40, 1.60] {
+                    run_pass(wide_bounds, params.sub_u, params.sub_v, scale, &mut best);
+                    if best.score >= 0.96 {
+                        break;
+                    }
+                }
             }
         }
     }
 
     crate::debug_log!(
         "[rMQR Grid] Sub-finder search found {} candidates, best score: {:.3} (scale={:.2}) at ({:.1}, {:.1})",
-        candidates_found,
-        best_score,
-        best_scale,
-        best_x,
-        best_y
+        best.candidates_found,
+        best.score,
+        best.scale,
+        best.x,
+        best.y
     );
 
-    if best_score > SUB_FINDER_ACCEPTANCE_THRESHOLD {
-        let su = (u_vec.0 * best_scale, u_vec.1 * best_scale);
-        let sv = (v_vec.0 * best_scale, v_vec.1 * best_scale);
-        let (cx, cy) = find_black_centroid_oriented(img, best_x, best_y, su, sv);
+    if best.score > SUB_FINDER_ACCEPTANCE_THRESHOLD {
+        let (cx, cy) = find_black_centroid_oriented(img, best.x, best.y, best.u_vec, best.v_vec);
         crate::debug_log!(
             "[rMQR Fast] Sub-finder Match: ({:.1}, {:.1}) Score: {:.4} -> Refined: ({:.1}, {:.1})",
-            best_x,
-            best_y,
-            best_score,
+            best.x,
+            best.y,
+            best.score,
             cx,
             cy
         );
-        return Some(((cx, cy), best_scale));
+        return Some(SubFinderMatch { center: (cx, cy), u_vec: best.u_vec, v_vec: best.v_vec });
     }
 
     crate::debug_log!(
         "[rMQR Fast] Sub-finder Match: best_score {:.3} too low (threshold {})",
-        best_score,
+        best.score,
         SUB_FINDER_ACCEPTANCE_THRESHOLD
     );
     None

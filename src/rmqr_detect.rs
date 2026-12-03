@@ -216,14 +216,30 @@ where
                 Point { x: round_to_i32(bl_f.0), y: round_to_i32(bl_f.1) },
             ];
 
-            // Validate corners are reasonable (all within image bounds or slightly outside)
+            // Validate corners are reasonable: on wide foreshortened diagonal symbols
+            // (e.g. 139-module rMQR at yaw ±30°, roll 45°/135°/225°), damped extrapolation
+            // from the 7x7 main finder can overshoot the image border by up to ~35% of the
+            // symbol width even when the real foreshortened far end lies inside the frame.
+            // Scale the corner margin with symbol width while requiring the symbol midpoint
+            // to lie inside the image bounds.
             let img_w = i32::try_from(img.width()).unwrap_or(i32::MAX);
             let img_h = i32::try_from(img.height()).unwrap_or(i32::MAX);
-            let margin = trunc_to_i32(main.module_size * 10.0);
+            let margin = trunc_to_i32(main.module_size * (width_f * 0.40).max(10.0));
 
-            let corners_valid = corners.iter().all(|c| {
-                c.x >= -margin && c.x <= img_w + margin && c.y >= -margin && c.y <= img_h + margin
-            });
+            let mid_x = (tl_f.0 + tr_f.0 + br_f.0 + bl_f.0) * 0.25;
+            let mid_y = (tl_f.1 + tr_f.1 + br_f.1 + bl_f.1) * 0.25;
+            let midpoint_in_bounds = mid_x >= 0.0
+                && mid_x <= img.width() as f64
+                && mid_y >= 0.0
+                && mid_y <= img.height() as f64;
+
+            let corners_valid = midpoint_in_bounds
+                && corners.iter().all(|c| {
+                    c.x >= -margin
+                        && c.x <= img_w.saturating_add(margin)
+                        && c.y >= -margin
+                        && c.y <= img_h.saturating_add(margin)
+                });
 
             if !corners_valid {
                 crate::debug_log!(

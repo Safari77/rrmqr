@@ -431,3 +431,108 @@ fn test_sweep_rmqr_wide_v27_curved_tilt_blur_jpeg() -> Result<(), Box<dyn Error>
 
     Ok(())
 }
+
+#[test]
+fn test_sweep_rmqr_wide_v27_diagonal_rolls_glare_noise() -> Result<(), Box<dyn Error>> {
+    if !python_has_sweep_deps() {
+        eprintln!("Skipping sweep_rmqr.py test: python3 with cv2 and numpy not available");
+        return Ok(());
+    }
+
+    // Arrange: cover diagonal rolls (135°, 225°), extreme yaw (±30°), pitch (±20°),
+    // cylindrical curvature (0.65), heavy blur (2.4), glare (40), and Gaussian noise (10).
+    rrmqr::debug::disable_debug();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = repo_root.join("tests/sweep_rmqr.py");
+    let source_png = repo_root.join("tests/data/rmqr_versions/rmqr_v27_H.png");
+    let expected_payload =
+        fs::read_to_string(repo_root.join("tests/data/rmqr_versions/rmqr_v27_H.txt"))?;
+    let tmp_dir = TempDirGuard::new("sweep_rmqr_wide_v27_diag")?;
+
+    let output = Command::new("python3")
+        .arg(&script)
+        .args([
+            "--quiet-zone-px",
+            "60",
+            "--radii",
+            "0,0.65",
+            "--yaws",
+            "-30,30",
+            "--pitches",
+            "-20,0,20",
+            "--rolls",
+            "135,225",
+            "--blurs",
+            "0.8,2.4",
+            "--qualities",
+            "70,25",
+            "--noise",
+            "10",
+            "--glare",
+            "40",
+            "--max-samples",
+            "16",
+        ])
+        .arg(&source_png)
+        .arg(tmp_dir.path())
+        .output()?;
+
+    assert!(
+        output.status.success(),
+        "sweep_rmqr.py failed (status={:?}):\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let manifest = GroundTruthManifest::load(&tmp_dir.path().join("ground_truth.json"))?;
+    assert_eq!(manifest.samples.len(), 16);
+    assert_eq!(manifest.ecc_level.as_deref(), Some("H"));
+    assert_eq!(manifest.expected_ecc_code(), Some(1));
+
+    // Act
+    let mut failures = Vec::new();
+    for sample in &manifest.samples {
+        let img_path = tmp_dir.path().join(&sample.filename);
+        let luma = image::open(&img_path)?.to_luma8();
+        let mut prepared = PreparedImage::prepare(luma);
+
+        let mut decoded = false;
+        for grid in prepared.detect_rmqr_grids() {
+            if let Ok((meta, content)) = grid.decode()
+                && content == expected_payload
+                && manifest.expected_ecc_code().is_none_or(|e| e == meta.ecc_level)
+            {
+                decoded = true;
+                break;
+            }
+        }
+
+        if !decoded {
+            let gt_outcome = try_decode_with_ground_truth(&prepared, &manifest, sample);
+            failures.push(format!(
+                "#{} {} (radius={}, yaw={}, pitch={}, roll={}, blur={}, q={}, gt_decode={:?})",
+                sample.id,
+                sample.filename,
+                sample.params.radius_ratio,
+                sample.params.yaw_deg,
+                sample.params.pitch_deg,
+                sample.params.roll_deg,
+                sample.params.blur_sigma,
+                sample.params.jpeg_quality,
+                gt_outcome,
+            ));
+        }
+    }
+
+    // Assert
+    assert!(
+        failures.is_empty(),
+        "{}/{} wide diagonal v27 samples failed to decode:\n{}",
+        failures.len(),
+        manifest.samples.len(),
+        failures.join("\n")
+    );
+
+    Ok(())
+}
