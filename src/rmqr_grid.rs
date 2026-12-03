@@ -512,9 +512,11 @@ impl RmqrGridLocation {
         }
 
         // On strongly curved wide symbols, planar jiggle can drag TR off the true corner
-        // bracket while chasing a global planar local minimum. Also test alignment meshes
-        // seeded from the top un-jiggled TR-bracket-anchored quads and keep the best mesh.
-        if has_alignments && fitness_ratio < 0.88 && !top_bracket_quads.is_empty() {
+        // bracket while chasing a global planar local minimum (and on 5-strip symbols,
+        // 4 good strips + 1 drifted end strip can still reach ~89% overall fitness).
+        // Also test alignment meshes seeded from the top un-jiggled TR-bracket-anchored
+        // quads whenever fitness is below 96% and keep the best mesh.
+        if has_alignments && fitness_ratio < 0.96 && !top_bracket_quads.is_empty() {
             for cand_quad in top_bracket_quads {
                 let already_close = cand_quad
                     .iter()

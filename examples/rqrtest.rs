@@ -386,8 +386,10 @@ fn print_rmqr_failure_diagnostics<S: rrmqr::prepare::ImageBuffer>(
     let top_bow = max_polyline_bow(&s.top_edge);
     let bottom_bow = max_polyline_bow(&s.bottom_edge);
 
+    let ecc_suffix =
+        gt.manifest.ecc_level.as_deref().map_or_else(String::new, |ecc| format!(", ECC={ecc}"));
     eprintln!(
-        "{prefix}[ground-truth #{}] {} ({}x{}), in_bounds={}, visible_on_cylinder={}",
+        "{prefix}[ground-truth #{}{ecc_suffix}] {} ({}x{}), in_bounds={}, visible_on_cylinder={}",
         s.id, s.filename, s.width, s.height, s.in_bounds, s.visible_on_cylinder
     );
     eprintln!(
@@ -534,9 +536,24 @@ fn decode_once(
                             )
                         });
                         match grid.decode() {
-                            Ok((_meta, content)) => {
+                            Ok((meta, content)) => {
                                 println!("{prefix}Found rMQR Code #{}: {}", idx + 1, content);
-                                if opts.expected.is_none_or(|exp| exp == content) {
+                                let ecc_ok = gt
+                                    .and_then(|g| g.manifest.expected_ecc_code())
+                                    .is_none_or(|exp_ecc| exp_ecc == meta.ecc_level);
+                                if !ecc_ok
+                                    && let Some(exp_label) =
+                                        gt.and_then(|g| g.manifest.ecc_level.as_deref())
+                                {
+                                    let got_label = if meta.ecc_level == 1 { "H" } else { "M" };
+                                    eprintln!(
+                                        "{prefix}rMQR Code #{} ECC mismatch: expected {}, got {}",
+                                        idx + 1,
+                                        exp_label,
+                                        got_label
+                                    );
+                                }
+                                if opts.expected.is_none_or(|exp| exp == content) && ecc_ok {
                                     outcome.rmqr_decoded += 1;
                                     if let Some(err) = loc_err {
                                         let replace = outcome.best_localization.is_none_or(|cur| {
@@ -546,7 +563,9 @@ fn decode_once(
                                             outcome.best_localization = Some(err);
                                         }
                                     }
-                                } else if let Some(exp) = opts.expected {
+                                } else if let Some(exp) = opts.expected
+                                    && exp != content
+                                {
                                     eprintln!(
                                         "{prefix}rMQR Code #{} payload mismatch: expected {:?}, got {:?}",
                                         idx + 1,
@@ -579,8 +598,13 @@ fn decode_once(
 
         if let Some(gt_ctx) = gt {
             if let Some(err) = outcome.best_localization {
+                let ecc_suffix = gt_ctx
+                    .manifest
+                    .ecc_level
+                    .as_deref()
+                    .map_or_else(String::new, |ecc| format!(", ECC={ecc}"));
                 println!(
-                    "{prefix}Ground truth (#{}): corner err mean={:.2}px max={:.2}px, top_edge mean={:.2}px max={:.2}px, bottom_edge mean={:.2}px max={:.2}px",
+                    "{prefix}Ground truth (#{}{ecc_suffix}): corner err mean={:.2}px max={:.2}px, top_edge mean={:.2}px max={:.2}px, bottom_edge mean={:.2}px max={:.2}px",
                     gt_ctx.sample.id,
                     err.corner_mean_px,
                     err.corner_max_px,

@@ -364,7 +364,7 @@ where
             vy
         );
 
-        let mut push_match = |raw_bits: u32, label: &str| -> bool {
+        let mut push_match = |raw_bits: u32, label: &str| -> Option<u32> {
             if let Some(corrected) = correct_rmqr_format_pattern(raw_bits, false) {
                 let data = extract_format_data(corrected, false);
                 let version_idx = (data & 0x1F) as usize;
@@ -389,28 +389,31 @@ where
                         );
                         candidates.push((info.width, info.height, rotation, hamming));
                     }
-                    return true;
+                    return Some(hamming);
                 }
             }
-            false
+            None
         };
 
-        let mut matched =
+        let mut best_rot_dist =
             push_match(proj_bits, if proj_persp.is_some() { "proj" } else { "linear" });
 
-        // If projective sampling found no match, also check linear extrapolation
-        if proj_persp.is_some() && !matched {
+        // If projective sampling found no exact/1-bit match, also check linear extrapolation
+        if proj_persp.is_some() && best_rot_dist.is_none_or(|d| d >= 2) {
             let (lin_bits, _, _) = sample_bits(false);
-            if lin_bits != proj_bits {
-                matched = push_match(lin_bits, "linear-fallback");
+            if lin_bits != proj_bits
+                && let Some(d) = push_match(lin_bits, "linear-fallback")
+            {
+                best_rot_dist = Some(best_rot_dist.map_or(d, |cur| cur.min(d)));
             }
         }
 
         // Under heavy blur or ink gain, the 7x7 finder outer corners expand slightly,
         // overestimating `(ux, uy)` and shifting the adjacent format columns (8..11)
-        // by ~0.3-0.5 modules. When the separator column (col 7) is predominantly white,
-        // retry with small scale/offset adjustments and 5-point majority voting.
-        if !matched {
+        // by ~0.3-0.5 modules (which can miss completely or hit a dist=2/3 false BCH match).
+        // When the separator column (col 7) is predominantly white, retry with small
+        // scale/offset adjustments and 5-point majority voting.
+        if best_rot_dist.is_none_or(|d| d >= 2) {
             let sep_white = (1..6)
                 .filter(|&row| {
                     let tx = 7.5;
@@ -451,8 +454,10 @@ where
                     }
                 }
 
-                if let Some((_, best_bits)) = best_fallback {
-                    push_match(best_bits, "shifted-fallback");
+                if let Some((h, best_bits)) = best_fallback
+                    && best_rot_dist.is_none_or(|d| h < d)
+                {
+                    let _ = push_match(best_bits, "shifted-fallback");
                 }
             }
         }

@@ -55,6 +55,7 @@ fn test_ground_truth_manifest_parse_and_geometry_helpers() -> Result<(), Box<dyn
     // Arrange
     let sample_json = r#"{
       "source_image": "rmqr_v11_H.png",
+      "ecc_level": "H",
       "source_size": [660, 340],
       "quiet_zone_px": 60.0,
       "corner_order": ["top_left_finder", "top_right", "bottom_right", "bottom_left"],
@@ -107,6 +108,8 @@ fn test_ground_truth_manifest_parse_and_geometry_helpers() -> Result<(), Box<dyn
 
     // Assert
     assert_eq!(manifest.source_image, "rmqr_v11_H.png");
+    assert_eq!(manifest.ecc_level.as_deref(), Some("H"));
+    assert_eq!(manifest.expected_ecc_code(), Some(1));
     assert_eq!(manifest.source_size, [660, 340]);
     assert_eq!(sample.id, 14);
     assert_eq!(sample.width, 392);
@@ -221,8 +224,9 @@ fn test_sweep_rmqr_v11_200_samples_decode_and_localize() -> Result<(), Box<dyn E
         {
             let grids = prepared.detect_rmqr_grids();
             for grid in &grids {
-                if let Ok((_meta, content)) = grid.decode()
+                if let Ok((meta, content)) = grid.decode()
                     && content == expected_payload
+                    && manifest.expected_ecc_code().is_none_or(|e| e == meta.ecc_level)
                 {
                     let err =
                         evaluate_localization(&grid.grid.grid, sample, &manifest.coordinate_system);
@@ -355,6 +359,8 @@ fn test_sweep_rmqr_wide_v27_curved_tilt_blur_jpeg() -> Result<(), Box<dyn Error>
 
     let manifest = GroundTruthManifest::load(&tmp_dir.path().join("ground_truth.json"))?;
     assert_eq!(manifest.samples.len(), 24);
+    assert_eq!(manifest.ecc_level.as_deref(), Some("M"));
+    assert_eq!(manifest.expected_ecc_code(), Some(0));
     assert!(
         manifest.samples.iter().all(|s| s.in_bounds),
         "expected all wide rolled sweep samples to remain in bounds"
@@ -374,8 +380,9 @@ fn test_sweep_rmqr_wide_v27_curved_tilt_blur_jpeg() -> Result<(), Box<dyn Error>
         {
             let grids = prepared.detect_rmqr_grids();
             for grid in &grids {
-                if let Ok((_meta, content)) = grid.decode()
+                if let Ok((meta, content)) = grid.decode()
                     && content == expected_payload
+                    && manifest.expected_ecc_code().is_none_or(|e| e == meta.ecc_level)
                 {
                     let err =
                         evaluate_localization(&grid.grid.grid, sample, &manifest.coordinate_system);

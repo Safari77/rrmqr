@@ -14,6 +14,7 @@ use rrmqr::{
 #[derive(Debug, Clone)]
 pub struct GroundTruthManifest {
     pub source_image: String,
+    pub ecc_level: Option<String>,
     pub source_size: [u32; 2],
     pub quiet_zone_px: f64,
     pub coordinate_system: String,
@@ -86,6 +87,7 @@ impl GroundTruthManifest {
         let obj = root.as_object()?;
 
         let source_image = req_str(obj, "source_image")?.to_owned();
+        let ecc_level = obj.get("ecc_level").and_then(|v| v.as_str().ok()).map(str::to_owned);
         let source_size_arr = req_array(obj, "source_size")?;
         let [w_val, h_val] = source_size_arr else {
             return Err("source_size must have 2 elements".into());
@@ -104,7 +106,7 @@ impl GroundTruthManifest {
             samples.push(parse_sample(entry)?);
         }
 
-        Ok(Self { source_image, source_size, quiet_zone_px, coordinate_system, samples })
+        Ok(Self { source_image, ecc_level, source_size, quiet_zone_px, coordinate_system, samples })
     }
 
     /// Look up the ground-truth entry matching `image_path` by basename.
@@ -120,6 +122,16 @@ impl GroundTruthManifest {
         let sym_w = f64::from(self.source_size[0]) - 2.0 * self.quiet_zone_px;
         let sym_h = f64::from(self.source_size[1]) - 2.0 * self.quiet_zone_px;
         if sym_w > 0.0 && sym_h > 0.0 { Some(sym_w / sym_h) } else { None }
+    }
+
+    /// Map the manifest's `ecc_level` (`"M"` / `"H"`) to `RmqrMetaData::ecc_level` (`0` / `1`).
+    #[must_use]
+    pub fn expected_ecc_code(&self) -> Option<u8> {
+        match self.ecc_level.as_deref() {
+            Some("M" | "m") => Some(0),
+            Some("H" | "h") => Some(1),
+            _ => None,
+        }
     }
 
     /// Coordinate shift from `rrmqr` pixel-corner coordinates to the manifest coordinate system.

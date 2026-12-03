@@ -44,6 +44,17 @@ def parse_int_list(raw: str) -> list[int]:
     return [int(x.strip()) for x in raw.split(",") if x.strip()]
 
 
+def infer_ecc_level(input_path: str) -> str | None:
+    """Infer rMQR error correction level ('M' or 'H') from filename suffix (_M / _H)."""
+    stem, _ = os.path.splitext(os.path.basename(input_path))
+    upper = stem.upper()
+    if upper.endswith("_H"):
+        return "H"
+    if upper.endswith("_M"):
+        return "M"
+    return None
+
+
 def simulate_print_and_paper(
     gray: np.ndarray,
     rng: np.random.Generator,
@@ -375,6 +386,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--seed", type=int, default=42, help="Master RNG seed")
     parser.add_argument(
+        "--ecc-level",
+        choices=["M", "H"],
+        default=None,
+        help="rMQR error correction level ('M' or 'H'); auto-inferred from _M/_H filename suffix if omitted",
+    )
+    parser.add_argument(
         "--draw-overlays",
         action="store_true",
         help="Also save PNG overlays showing projected ground-truth corners and curved edges",
@@ -522,8 +539,11 @@ def main() -> int:
             }
         )
 
+    ecc_level: str | None = args.ecc_level or infer_ecc_level(args.input_png)
+
     manifest = {
         "source_image": os.path.basename(args.input_png),
+        "ecc_level": ecc_level,
         "source_size": [int(w0), int(h0)],
         "quiet_zone_px": args.quiet_zone_px,
         "corner_order": ["top_left_finder", "top_right", "bottom_right", "bottom_left"],
