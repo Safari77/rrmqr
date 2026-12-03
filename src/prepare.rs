@@ -1,4 +1,4 @@
-use std::{cmp, num::NonZeroUsize};
+use std::{cmp, num::NonZeroUsize, sync::Arc};
 
 use image::{GrayImage, RgbImage};
 use lru::LruCache;
@@ -21,7 +21,7 @@ pub struct PreparationConfig {
     pub contrast_stretch: bool,
     /// If true, uses imageproc's adaptive thresholding (slower but handles shadows)
     pub use_adaptive: bool,
-    /// Block radius for adaptive thresholding (default ~50)
+    /// Block radius for adaptive / Wolf-Jolion thresholding (default ~50)
     pub adaptive_block_radius: u32,
     /// Constant subtracted from the mean or weighted mean (default ~10).
     /// Positive values make the result blacker (more strict).
@@ -29,6 +29,11 @@ pub struct PreparationConfig {
     /// If true, uses the Hybrid Binarizer (a local thresholding algorithm designed for
     /// high frequency images like QR codes). Takes precedence over `use_adaptive`.
     pub use_hybrid_binarizer: bool,
+    /// If true, uses Wolf-Jolion local thresholding with integral images and barcode
+    /// flat-region protection. Takes precedence over `use_hybrid_binarizer` and `use_adaptive`.
+    pub use_wolf_jolion: bool,
+    /// Wolf-Jolion contrast sensitivity parameter `k` (typically 0.3..0.5, default 0.5).
+    pub wolf_jolion_k: f32,
 }
 
 impl Default for PreparationConfig {
@@ -41,6 +46,8 @@ impl Default for PreparationConfig {
             adaptive_block_radius: 50,
             adaptive_threshold_delta: 10,
             use_hybrid_binarizer: false,
+            use_wolf_jolion: false,
+            wolf_jolion_k: 0.5,
         }
     }
 }
@@ -54,6 +61,9 @@ impl Default for PreparationConfig {
 pub struct PreparedImage<S> {
     buffer: S,
     cache: LruCache<u8, ColoredRegion>,
+    /// Per-pixel binarization margin `|luma - threshold|` (`0..=255`) for soft-decision
+    /// erasure marking, shared across clones via `Arc`.
+    confidence: Option<Arc<[u8]>>,
 }
 
 pub trait ImageBuffer {
@@ -213,7 +223,14 @@ where
             Self::apply_contrast_stretch(&mut buf);
         }
 
-        let prepared = if config.use_hybrid_binarizer {
+        let prepared = if config.use_wolf_jolion {
+            crate::debug_log!(
+                "Using Wolf-Jolion Thresholding (radius={}, k={:.2})",
+                config.adaptive_block_radius,
+                config.wolf_jolion_k
+            );
+            Self::prepare_wolf_jolion(buf, w, h, config.adaptive_block_radius, config.wolf_jolion_k)
+        } else if config.use_hybrid_binarizer {
             crate::debug_log!("Using Hybrid Binarizer");
             Self::prepare_hybrid(buf)
         } else if config.use_adaptive {
@@ -230,14 +247,23 @@ where
             let final_thresh = (threshold as i16 + config.threshold_bias).clamp(0, 255) as u8;
             crate::debug_log!("Using Global Threshold: {}", final_thresh);
 
+            let mut conf = vec![255u8; w.saturating_mul(h)];
             for y in 0..h {
+                let row_off = y * w;
                 for x in 0..w {
                     let p = buf.get_pixel(x, y);
                     let fill = if p < final_thresh { PixelColor::Black } else { PixelColor::White };
                     buf.set_pixel(x, y, fill.into());
+                    if let Some(slot) = conf.get_mut(row_off + x) {
+                        *slot = p.abs_diff(final_thresh);
+                    }
                 }
             }
-            PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP) }
+            PreparedImage {
+                buffer: buf,
+                cache: LruCache::new(REGION_CACHE_CAP),
+                confidence: Some(Arc::from(conf)),
+            }
         };
 
         if crate::debug::is_debug_enabled() {
@@ -324,32 +350,187 @@ where
 
     fn prepare_adaptive_custom(mut buf: S, w: usize, h: usize, radius: u32, delta: i32) -> Self {
         let (Ok(w_u32), Ok(h_u32)) = (u32::try_from(w), u32::try_from(h)) else {
-            return PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP) };
+            return PreparedImage {
+                buffer: buf,
+                cache: LruCache::new(REGION_CACHE_CAP),
+                confidence: None,
+            };
         };
-        // 1. Convert S to GrayImage for imageproc
+        // 1. Convert S to GrayImage for imageproc and record integral sum for confidence
         let mut gray_img = image::GrayImage::new(w_u32, h_u32);
+        let stride = w + 1;
+        let mut int_sum = vec![0u64; stride.saturating_mul(h + 1)];
         for (y_u32, y) in (0u32..).zip(0..h) {
+            let mut row_acc = 0u64;
+            let row_cur = (y + 1) * stride;
+            let row_prev = y * stride;
             for (x_u32, x) in (0u32..).zip(0..w) {
                 let p = buf.get_pixel(x, y);
                 gray_img.put_pixel(x_u32, y_u32, image::Luma([p]));
+                row_acc += u64::from(p);
+                let above = int_sum.get(row_prev + x + 1).copied().unwrap_or(0);
+                if let Some(slot) = int_sum.get_mut(row_cur + x + 1) {
+                    *slot = row_acc + above;
+                }
             }
         }
 
         // 2. Run ImageProc Adaptive Threshold with configurable delta
         let binary_img = imageproc::contrast::adaptive_threshold(&gray_img, radius, delta);
 
-        // 3. Map back to PreparedImage buffer S
+        // 3. Map back to PreparedImage buffer S and record local threshold margin
         // rqrr convention: 1 = Black, 0 = White
         // imageproc binary convention: 0 = Black, 255 = White
+        let rad = radius as usize;
+        let mut conf = vec![255u8; w.saturating_mul(h)];
         for (y_u32, y) in (0u32..).zip(0..h) {
+            let y0 = y.saturating_sub(rad);
+            let y1 = cmp::min(y + rad + 1, h);
+            let row_off = y * w;
             for (x_u32, x) in (0u32..).zip(0..w) {
+                let x0 = x.saturating_sub(rad);
+                let x1 = cmp::min(x + rad + 1, w);
+                let area = ((x1 - x0) * (y1 - y0)).max(1) as u64;
+                let s = rect_sum(&int_sum, stride, x0, y0, x1, y1);
+                let local_mean = i32::try_from(s / area).unwrap_or(128);
+                let local_thresh = u8::try_from((local_mean - delta).clamp(0, 255)).unwrap_or(128);
+                let orig = gray_img.get_pixel(x_u32, y_u32).0[0];
+                if let Some(slot) = conf.get_mut(row_off + x) {
+                    *slot = orig.abs_diff(local_thresh);
+                }
+
                 let pixel = binary_img.get_pixel(x_u32, y_u32).0[0];
                 let val = u8::from(pixel == 0);
                 buf.set_pixel(x, y, val);
             }
         }
 
-        PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP) }
+        PreparedImage {
+            buffer: buf,
+            cache: LruCache::new(REGION_CACHE_CAP),
+            confidence: Some(Arc::from(conf)),
+        }
+    }
+
+    /// Wolf-Jolion local binarization computed in O(W*H) via summed-area tables
+    /// (`sum` and `sum_sq`), with a barcode-safe flat-region guard that falls back to
+    /// Otsu when local standard deviation is near zero so large dark modules and dark
+    /// backgrounds are never hollowed out.
+    fn prepare_wolf_jolion(mut buf: S, w: usize, h: usize, radius: u32, k: f32) -> Self {
+        let total = w.saturating_mul(h);
+        if total == 0 {
+            return PreparedImage {
+                buffer: buf,
+                cache: LruCache::new(REGION_CACHE_CAP),
+                confidence: None,
+            };
+        }
+
+        let otsu = f64::from(compute_otsu_threshold(&buf));
+        let stride = w + 1;
+        let table_len = stride.saturating_mul(h + 1);
+        let mut int_sum = vec![0u64; table_len];
+        let mut int_sq = vec![0u64; table_len];
+        let mut luma = vec![0u8; total];
+        let mut min_i = 255u8;
+
+        for y in 0..h {
+            let mut row_s = 0u64;
+            let mut row_sq = 0u64;
+            let cur = (y + 1) * stride;
+            let prev = y * stride;
+            let row_off = y * w;
+            for x in 0..w {
+                let p = buf.get_pixel(x, y);
+                if p < min_i {
+                    min_i = p;
+                }
+                if let Some(slot) = luma.get_mut(row_off + x) {
+                    *slot = p;
+                }
+                let p64 = u64::from(p);
+                row_s += p64;
+                row_sq += p64 * p64;
+                let above_s = int_sum.get(prev + x + 1).copied().unwrap_or(0);
+                let above_sq = int_sq.get(prev + x + 1).copied().unwrap_or(0);
+                if let Some(slot) = int_sum.get_mut(cur + x + 1) {
+                    *slot = row_s + above_s;
+                }
+                if let Some(slot) = int_sq.get_mut(cur + x + 1) {
+                    *slot = row_sq + above_sq;
+                }
+            }
+        }
+
+        let rad = (radius as usize).max(4);
+        let mut max_std = 0.0f64;
+
+        // Pass 1: find global maximum local standard deviation R = max(s(x, y))
+        for y in 0..h {
+            let y0 = y.saturating_sub(rad);
+            let y1 = cmp::min(y + rad + 1, h);
+            for x in 0..w {
+                let x0 = x.saturating_sub(rad);
+                let x1 = cmp::min(x + rad + 1, w);
+                let area = ((x1 - x0) * (y1 - y0)).max(1) as f64;
+                let s = rect_sum(&int_sum, stride, x0, y0, x1, y1) as f64;
+                let sq = rect_sum(&int_sq, stride, x0, y0, x1, y1) as f64;
+                let mean = s / area;
+                let var = (sq / area - mean * mean).max(0.0);
+                let std = var.sqrt();
+                if std > max_std {
+                    max_std = std;
+                }
+            }
+        }
+
+        let k_f = f64::from(k.clamp(0.05, 0.95));
+        let min_f = f64::from(min_i);
+        let flat_std_limit = max_std * 0.08;
+        let inv_max_std = if max_std > f64::EPSILON { 1.0 / max_std } else { 0.0 };
+        let mut conf = vec![255u8; total];
+
+        // Pass 2: compute Wolf-Jolion threshold per pixel and binarize
+        for y in 0..h {
+            let y0 = y.saturating_sub(rad);
+            let y1 = cmp::min(y + rad + 1, h);
+            let row_off = y * w;
+            for x in 0..w {
+                let x0 = x.saturating_sub(rad);
+                let x1 = cmp::min(x + rad + 1, w);
+                let area = ((x1 - x0) * (y1 - y0)).max(1) as f64;
+                let s = rect_sum(&int_sum, stride, x0, y0, x1, y1) as f64;
+                let sq = rect_sum(&int_sq, stride, x0, y0, x1, y1) as f64;
+                let mean = s / area;
+                let var = (sq / area - mean * mean).max(0.0);
+                let std = var.sqrt();
+
+                let thresh = if std <= flat_std_limit || max_std <= f64::EPSILON {
+                    otsu
+                } else {
+                    let r = std * inv_max_std;
+                    ((1.0 - k_f) * mean + k_f * min_f + k_f * r * (mean - min_f)).clamp(0.0, 255.0)
+                };
+
+                let p = luma.get(row_off + x).copied().unwrap_or(0);
+                let val = u8::from(f64::from(p) < thresh);
+                buf.set_pixel(x, y, val);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "thresh is clamped to 0.0..=255.0 before rounding to u8"
+                )]
+                let thresh_u8 = thresh.round() as u8;
+                if let Some(slot) = conf.get_mut(row_off + x) {
+                    *slot = p.abs_diff(thresh_u8);
+                }
+            }
+        }
+
+        PreparedImage {
+            buffer: buf,
+            cache: LruCache::new(REGION_CACHE_CAP),
+            confidence: Some(Arc::from(conf)),
+        }
     }
 
     /// Implementation of the Hybrid Binarizer from ZXing.
@@ -468,6 +649,7 @@ where
         }
 
         // 3. Apply Thresholds to create Binary Image
+        let mut conf = vec![255u8; w.saturating_mul(h)];
         for y in 0..sub_height {
             let y_offset = cmp::min(y * BLOCK_SIZE, h.saturating_sub(BLOCK_SIZE));
             let y_limit = cmp::min(y_offset + BLOCK_SIZE, h);
@@ -482,18 +664,35 @@ where
                 .unwrap_or(0);
 
                 for yy in y_offset..y_limit {
+                    let row_off = yy * w;
                     for xx in x_offset..x_limit {
                         let p = buf.get_pixel(xx, yy);
                         // rqrr convention: 1 = Black, 0 = White
                         let val = if p <= threshold { 1 } else { 0 };
                         buf.set_pixel(xx, yy, val);
+                        if let Some(slot) = conf.get_mut(row_off + xx) {
+                            *slot = p.abs_diff(threshold);
+                        }
                     }
                 }
             }
         }
 
-        PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP) }
+        PreparedImage {
+            buffer: buf,
+            cache: LruCache::new(REGION_CACHE_CAP),
+            confidence: Some(Arc::from(conf)),
+        }
     }
+}
+
+#[inline]
+fn rect_sum(table: &[u64], stride: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> u64 {
+    let br = table.get(y1 * stride + x1).copied().unwrap_or(0);
+    let tr = table.get(y0 * stride + x1).copied().unwrap_or(0);
+    let bl = table.get(y1 * stride + x0).copied().unwrap_or(0);
+    let tl = table.get(y0 * stride + x0).copied().unwrap_or(0);
+    br.saturating_add(tl).saturating_sub(tr.saturating_add(bl))
 }
 pub trait AreaFiller {
     fn update(&mut self, row: Row);
@@ -690,8 +889,28 @@ where
         // Log detection results
         crate::rmqr_detect::log_rmqr_detection(&patterns, &regions);
 
-        // Convert regions to grid locations
+        // Convert regions to grid locations, keeping at most one best-fitting grid per
+        // physical 7x7 main finder so spurious 90-degree BCH ghost orientations cannot
+        // emit phantom DataEcc candidates alongside a valid symbol.
+        let mut best_per_finder: Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> = Vec::new();
         for (i, region) in regions.iter().enumerate() {
+            let finder_center = region.main_finder.center;
+
+            // If this physical finder already produced a high-confidence grid (>= 85%),
+            // skip lower-priority alternative rotations for the same finder.
+            if best_per_finder.iter().any(|(fc, loc)| {
+                (fc.x - finder_center.x).abs() + (fc.y - finder_center.y).abs() < 10
+                    && loc.fitness_ratio >= 0.85
+            }) {
+                crate::debug_log!(
+                    "[rMQR-DEBUG] Skipping secondary region {} ({}x{}): finder already matched",
+                    i,
+                    region.width,
+                    region.height
+                );
+                continue;
+            }
+
             crate::debug_log!(
                 "[rMQR-DEBUG] Processing region {}: {}x{}",
                 i,
@@ -702,21 +921,37 @@ where
             if let Some(grid_location) =
                 crate::rmqr_grid::RmqrGridLocation::from_region(self, region)
             {
-                crate::debug_log!("[rMQR-DEBUG] Grid location {} created successfully", i);
+                crate::debug_log!(
+                    "[rMQR-DEBUG] Grid location {} created successfully (fitness={:.1}%)",
+                    i,
+                    grid_location.fitness_ratio * 100.0
+                );
 
-                let bounds = grid_location.corners;
-
-                crate::debug_log!("[rMQR-DEBUG] Grid {} bounds:", i);
-                crate::debug_log!("  Top-left: ({}, {})", bounds[0].x, bounds[0].y);
-                crate::debug_log!("  Top-right: ({}, {})", bounds[1].x, bounds[1].y);
-                crate::debug_log!("  Bottom-right: ({}, {})", bounds[2].x, bounds[2].y);
-                crate::debug_log!("  Bottom-left: ({}, {})", bounds[3].x, bounds[3].y);
-
-                let grid = grid_location.into_grid_image(self);
-                res.push(crate::RmqrGrid { grid, bounds });
+                if let Some((_, existing)) = best_per_finder.iter_mut().find(|(fc, _)| {
+                    (fc.x - finder_center.x).abs() + (fc.y - finder_center.y).abs() < 10
+                }) {
+                    if grid_location.fitness_ratio > existing.fitness_ratio {
+                        *existing = grid_location;
+                    }
+                } else {
+                    best_per_finder.push((finder_center, grid_location));
+                }
             } else {
                 crate::debug_log!("[rMQR-DEBUG] Failed to create grid location for region {}", i);
             }
+        }
+
+        for (i, (_, grid_location)) in best_per_finder.into_iter().enumerate() {
+            let bounds = grid_location.corners;
+
+            crate::debug_log!("[rMQR-DEBUG] Grid {} bounds:", i);
+            crate::debug_log!("  Top-left: ({}, {})", bounds[0].x, bounds[0].y);
+            crate::debug_log!("  Top-right: ({}, {})", bounds[1].x, bounds[1].y);
+            crate::debug_log!("  Bottom-right: ({}, {})", bounds[2].x, bounds[2].y);
+            crate::debug_log!("  Bottom-left: ({}, {})", bounds[3].x, bounds[3].y);
+
+            let grid = grid_location.into_grid_image(self);
+            res.push(crate::RmqrGrid { grid, bounds });
         }
 
         crate::debug_log!("[rMQR-DEBUG] Returning {} detected rMQR grids", res.len());
@@ -801,7 +1036,18 @@ where
             }
         }
 
-        PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP) }
+        PreparedImage { buffer: buf, cache: LruCache::new(REGION_CACHE_CAP), confidence: None }
+    }
+
+    /// Return the binarization confidence margin (`|luma - threshold|` in `0..=255`) for `(x, y)`.
+    /// Returns `255` when no grayscale confidence map was captured (e.g. pure binary bitmaps).
+    #[inline]
+    pub(crate) fn get_pixel_confidence(&self, x: usize, y: usize) -> u8 {
+        self.confidence
+            .as_ref()
+            .and_then(|c| c.get(y.saturating_mul(self.width()).saturating_add(x)))
+            .copied()
+            .unwrap_or(255)
     }
 
     /// Return the width of the image
@@ -1070,7 +1316,7 @@ mod tests {
         }
         let buffer = BasicImageBuffer { w: 3, h: 3, pixels: pixels.into_boxed_slice() };
 
-        PreparedImage { buffer, cache: LruCache::new(REGION_CACHE_CAP) }
+        PreparedImage { buffer, cache: LruCache::new(REGION_CACHE_CAP), confidence: None }
     }
 
     #[test]

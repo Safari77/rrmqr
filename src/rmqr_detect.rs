@@ -307,7 +307,7 @@ where
         (8, 1),
     ];
 
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<(usize, usize, usize, u32)> = Vec::new();
 
     for rotation in 0..4 {
         let rot_corners = get_rotated_corners(&finder.corners, rotation);
@@ -368,20 +368,26 @@ where
             if let Some(corrected) = correct_rmqr_format_pattern(raw_bits, false) {
                 let data = extract_format_data(corrected, false);
                 let version_idx = (data & 0x1F) as usize;
+                let hamming = (raw_bits ^ corrected).count_ones();
                 if let Some(info) = RMQR_VERSION_DATA.get(version_idx) {
-                    let cand = (info.width, info.height, rotation);
-                    if !candidates.contains(&cand) {
+                    if let Some(existing) = candidates
+                        .iter_mut()
+                        .find(|c| c.0 == info.width && c.1 == info.height && c.2 == rotation)
+                    {
+                        existing.3 = existing.3.min(hamming);
+                    } else {
                         crate::debug_log!(
-                            "[rMQR] Rot {} ({}) matched version {} ({}x{}), raw={:05X} corrected={:05X}",
+                            "[rMQR] Rot {} ({}) matched version {} ({}x{}), raw={:05X} corrected={:05X} (dist={})",
                             rotation,
                             label,
                             version_idx,
                             info.width,
                             info.height,
                             raw_bits,
-                            corrected
+                            corrected,
+                            hamming
                         );
-                        candidates.push(cand);
+                        candidates.push((info.width, info.height, rotation, hamming));
                     }
                     return true;
                 }
@@ -400,7 +406,9 @@ where
         }
     }
 
-    candidates
+    // Prioritize exact (0-error) format matches ahead of higher-distance BCH matches.
+    candidates.sort_by_key(|&(_, _, _, dist)| dist);
+    candidates.into_iter().map(|(w, h, rot, _)| (w, h, rot)).collect()
 }
 
 /// Build a perspective transform from the 7x7 finder outer corners `[TL, TR, BR, BL]`

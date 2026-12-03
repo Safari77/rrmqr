@@ -119,6 +119,11 @@ pub trait RectBitGrid {
     fn get_pixel_coords(&self, _row: usize, _col: usize) -> Option<(f64, f64)> {
         None
     }
+    /// Confidence score for module `(row, col)` in `0..=255` (`255` = completely certain).
+    /// Lower values mark ambiguous or damaged modules for RS erasure-assisted decoding.
+    fn bit_confidence(&self, _row: usize, _col: usize) -> u8 {
+        255
+    }
 }
 
 // ============================================================================
@@ -303,40 +308,89 @@ where
         );
 
         // Call read_rmqr_data inside loop to respect the Version in 'meta'
-        let raw = read_rmqr_data(grid, &meta, grid_index);
+        let (raw, byte_conf) = read_rmqr_data(grid, &meta, grid_index);
 
         if raw.len == 0 {
             crate::debug_log!("[rMQR] Attempt produced 0 bits. Skipping.");
             continue;
         }
 
-        let candidates = rmqr_ecc::rmqr_ecc_candidates(&meta, &raw, &[]);
+        let try_decode_candidates = |candidates: Vec<(RmqrCorrectedStream, usize)>,
+                                     label: &str,
+                                     writer: &mut W|
+         -> Option<DeQRResult<RmqrMetaData>> {
+            for (stream, error_count) in candidates {
+                let mut temp_buf = Vec::new();
+                match decode_rmqr_payload(&meta, stream, &mut temp_buf) {
+                    Ok(_) => {
+                        crate::debug_log!(
+                            "[rMQR] SUCCESS: Decoded using {} [{}] (errors={}). Payload valid.",
+                            source,
+                            label,
+                            error_count
+                        );
+                        if writer.write_all(&temp_buf).is_err() {
+                            return Some(Err(DeQRError::IoError));
+                        }
+                        return Some(Ok(meta));
+                    }
+                    Err(e) => {
+                        crate::debug_log!(
+                            "[rMQR] Warning: ECC Valid [{}] (errors={}) but Payload Failed ({:?}).",
+                            label,
+                            error_count,
+                            e
+                        );
+                    }
+                }
+            }
+            None
+        };
 
+        // Pass 1: Standard error-only RS decoding (zero erasure overhead on clean codes).
+        let candidates = rmqr_ecc::rmqr_ecc_candidates(&meta, &raw, &[]);
         if candidates.is_empty() {
             crate::debug_log!("[rMQR] No valid ECC solutions for this config.");
+        } else if let Some(res) = try_decode_candidates(candidates, "standard", &mut writer) {
+            return res;
         }
 
-        for (stream, error_count) in candidates {
-            let mut temp_buf = Vec::new();
+        // Pass 2: Confidence-ordered progressive erasure-assisted RS decoding.
+        if let Some(ecc_params) = meta.version.info().ecc.get(usize::from(meta.ecc_level)) {
+            let total_ecc = ecc_params.bs.saturating_sub(ecc_params.dw);
+            let mut low_conf: Vec<(u8, usize)> = byte_conf
+                .iter()
+                .enumerate()
+                .filter_map(|(byte_idx, &conf)| (conf < 200).then_some((conf, byte_idx)))
+                .collect();
 
-            match decode_rmqr_payload(&meta, stream, &mut temp_buf) {
-                Ok(_) => {
-                    crate::debug_log!(
-                        "[rMQR] SUCCESS: Decoded using {} (errors={}). Payload valid.",
-                        source,
-                        error_count
-                    );
+            if !low_conf.is_empty() && total_ecc > 0 {
+                low_conf.sort_unstable();
+                let sorted_indices: Vec<usize> = low_conf.iter().map(|&(_, idx)| idx).collect();
+                let very_low_n = low_conf.iter().take_while(|&&(c, _)| c < 64).count();
+                let med_low_n = low_conf.iter().take_while(|&&(c, _)| c < 128).count();
+                let half_cap = (total_ecc / 2).max(1).min(sorted_indices.len());
+                let three_quarter_cap = ((total_ecc * 3) / 4).max(1).min(sorted_indices.len());
 
-                    writer.write_all(&temp_buf).map_err(|_| DeQRError::IoError)?;
-
-                    return Ok(meta);
-                }
-                Err(e) => {
-                    crate::debug_log!(
-                        "[rMQR] Warning: ECC Valid (errors={}) but Payload Failed ({:?}).",
-                        error_count,
-                        e
-                    );
+                let mut prev_n = 0usize;
+                for count in [very_low_n, med_low_n, half_cap, three_quarter_cap] {
+                    if count == 0 || count == prev_n {
+                        continue;
+                    }
+                    prev_n = count;
+                    if let Some(erasure_slice) = sorted_indices.get(..count) {
+                        crate::debug_log!(
+                            "[rMQR] Retrying RS with {} low-confidence erasures",
+                            erasure_slice.len()
+                        );
+                        let erasure_cands =
+                            rmqr_ecc::rmqr_ecc_candidates(&meta, &raw, erasure_slice);
+                        if let Some(res) =
+                            try_decode_candidates(erasure_cands, "erasure", &mut writer)
+                        {
+                            return res;
+                        }
+                    }
                 }
             }
         }
@@ -413,7 +467,7 @@ fn decode_format_bits(data_val: u32, width: usize, height: usize) -> DeQRResult<
 // DATA READING
 // ============================================================================
 
-fn read_rmqr_data<G>(grid: &G, meta: &RmqrMetaData, grid_index: usize) -> RmqrRawData
+fn read_rmqr_data<G>(grid: &G, meta: &RmqrMetaData, grid_index: usize) -> (RmqrRawData, Vec<u8>)
 where
     G: RectBitGrid,
 {
@@ -422,10 +476,11 @@ where
     let height = grid.height();
     let info = meta.version.info();
     let Some(ecc_params) = info.ecc.get(usize::from(meta.ecc_level)) else {
-        return data;
+        return (data, Vec::new());
     };
     let total_codewords = ecc_params.bs;
     let capacity_bits = total_codewords * 8;
+    let mut byte_conf = vec![255u8; total_codewords];
     let debug_enabled = crate::debug::is_debug_enabled();
 
     if debug_enabled {
@@ -465,76 +520,48 @@ where
     // Collect bit positions for debug (bit_idx, row, col, px, py, raw_bit, masked_bit)
     let mut bit_positions: Vec<(usize, usize, usize, f64, f64, bool, bool)> = Vec::new();
 
+    let mut push_cell = |row: usize, col: usize| -> bool {
+        if is_rmqr_reserved(height, width, row, col) {
+            return false;
+        }
+        let raw_bit = grid.bit(row, col);
+        let mask_bit = rmqr_mask_bit(row, col);
+        let final_bit = raw_bit ^ mask_bit;
+        let bit_conf = grid.bit_confidence(row, col);
+        let byte_idx = data.len >> 3;
+        if let Some(slot) = byte_conf.get_mut(byte_idx) {
+            *slot = (*slot).min(bit_conf);
+        }
+        if debug_enabled {
+            let (px, py) = grid.get_pixel_coords(row, col).unwrap_or((-1.0, -1.0));
+            bit_positions.push((data.len, row, col, px, py, raw_bit, final_bit));
+        }
+        data.push(final_bit);
+        data.len >= capacity_bits
+    };
+
     let mut col = width - 2;
-    while col > 0 {
+    let mut full = false;
+    while col > 0 && !full {
         let col_right = col;
-        let col_left = if col > 0 { col - 1 } else { 0 };
+        let col_left = col - 1;
         let pair_index = (width - 1 - col) / 2;
         let going_up = pair_index.is_multiple_of(2);
 
         if going_up {
             for row in (0..height).rev() {
-                if !is_rmqr_reserved(height, width, row, col_right) {
-                    let raw_bit = grid.bit(row, col_right);
-                    let mask_bit = rmqr_mask_bit(row, col_right);
-                    let final_bit = raw_bit ^ mask_bit;
-                    if debug_enabled {
-                        let (px, py) =
-                            grid.get_pixel_coords(row, col_right).unwrap_or((-1.0, -1.0));
-                        bit_positions.push((data.len, row, col_right, px, py, raw_bit, final_bit));
-                    }
-                    data.push(final_bit);
-                    if data.len >= capacity_bits {
-                        break;
-                    }
-                }
-                if col_left > 0 && !is_rmqr_reserved(height, width, row, col_left) {
-                    let raw_bit = grid.bit(row, col_left);
-                    let mask_bit = rmqr_mask_bit(row, col_left);
-                    let final_bit = raw_bit ^ mask_bit;
-                    if debug_enabled {
-                        let (px, py) = grid.get_pixel_coords(row, col_left).unwrap_or((-1.0, -1.0));
-                        bit_positions.push((data.len, row, col_left, px, py, raw_bit, final_bit));
-                    }
-                    data.push(final_bit);
-                    if data.len >= capacity_bits {
-                        break;
-                    }
+                if push_cell(row, col_right) || (col_left > 0 && push_cell(row, col_left)) {
+                    full = true;
+                    break;
                 }
             }
         } else {
             for row in 0..height {
-                if !is_rmqr_reserved(height, width, row, col_right) {
-                    let raw_bit = grid.bit(row, col_right);
-                    let mask_bit = rmqr_mask_bit(row, col_right);
-                    let final_bit = raw_bit ^ mask_bit;
-                    if debug_enabled {
-                        let (px, py) =
-                            grid.get_pixel_coords(row, col_right).unwrap_or((-1.0, -1.0));
-                        bit_positions.push((data.len, row, col_right, px, py, raw_bit, final_bit));
-                    }
-                    data.push(final_bit);
-                    if data.len >= capacity_bits {
-                        break;
-                    }
-                }
-                if col_left > 0 && !is_rmqr_reserved(height, width, row, col_left) {
-                    let raw_bit = grid.bit(row, col_left);
-                    let mask_bit = rmqr_mask_bit(row, col_left);
-                    let final_bit = raw_bit ^ mask_bit;
-                    if debug_enabled {
-                        let (px, py) = grid.get_pixel_coords(row, col_left).unwrap_or((-1.0, -1.0));
-                        bit_positions.push((data.len, row, col_left, px, py, raw_bit, final_bit));
-                    }
-                    data.push(final_bit);
-                    if data.len >= capacity_bits {
-                        break;
-                    }
+                if push_cell(row, col_right) || (col_left > 0 && push_cell(row, col_left)) {
+                    full = true;
+                    break;
                 }
             }
-        }
-        if data.len >= capacity_bits {
-            break;
         }
         if col < 2 {
             break;
@@ -573,7 +600,7 @@ where
         crate::debug_log!("[rMQR] All bytes: {}", all_bytes);
     }
 
-    data
+    (data, byte_conf)
 }
 
 // ============================================================================

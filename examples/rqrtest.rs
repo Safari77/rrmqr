@@ -208,7 +208,7 @@ fn rotate_rgb_padded(src: &RgbImage, degrees: f64) -> RgbImage {
 #[command(author, version, about, long_about = None)]
 #[command(group(
     ArgGroup::new("binarizer")
-        .args(["use_hybrid_binarizer", "use_adaptive"])
+        .args(["use_hybrid_binarizer", "use_adaptive", "use_wolf_jolion"])
         .required(false)
         .multiple(false)
 ))]
@@ -256,6 +256,14 @@ struct Args {
     /// Use adaptive thresholding
     #[arg(long, default_value_t = false)]
     use_adaptive: bool,
+
+    /// Use Wolf-Jolion local thresholding
+    #[arg(long, default_value_t = false)]
+    use_wolf_jolion: bool,
+
+    /// Wolf-Jolion sensitivity parameter k (0.05..0.95)
+    #[arg(long, default_value_t = 0.5)]
+    wolf_k: f32,
 
     /// Adaptive block radius
     #[arg(short = 'r', long, default_value_t = 50)]
@@ -377,6 +385,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         contrast_stretch: args.contrast_stretch,
         use_hybrid_binarizer: args.use_hybrid_binarizer,
         use_adaptive: args.use_adaptive,
+        use_wolf_jolion: args.use_wolf_jolion,
+        wolf_jolion_k: args.wolf_k,
         adaptive_block_radius: args.adaptive_block_radius,
         adaptive_threshold_delta: args.adaptive_threshold_delta,
     };

@@ -3,9 +3,10 @@ use std::error::Error;
 use g2p::{GaloisField, g2p};
 use image::{GrayImage, Luma, imageops};
 use rrmqr::{
-    PreparedImage,
+    DeQRError, PreparedImage,
+    prepare::PreparationConfig,
     rmqr_decode::{RectBitGrid, RmqrRawData, decode_rmqr},
-    rmqr_ecc::rmqr_ecc_candidates,
+    rmqr_ecc::{correct_rmqr_block, rmqr_ecc_candidates},
     rmqr_version_db::{
         RMQR_FORMAT_PATTERNS_MAIN, RMQR_FORMAT_PATTERNS_SUB, RMQR_VERSION_DATA,
         get_alignment_positions, is_rmqr_reserved, rmqr_mask_bit,
@@ -938,5 +939,400 @@ fn test_rmqr_r7x43_rot5ccw_full_360_rotations() -> Result<(), Box<dyn Error>> {
             "R7x43 full-360 rotation decode failed at {deg} degrees"
         );
     }
+    Ok(())
+}
+
+struct ConfidenceGrid {
+    grid: RawGrid,
+    confidences: Vec<u8>,
+}
+
+impl ConfidenceGrid {
+    fn from_raw(grid: RawGrid) -> Self {
+        let len = grid.width * grid.height;
+        Self { grid, confidences: vec![255; len] }
+    }
+
+    fn set_confidence(&mut self, row: usize, col: usize, conf: u8) {
+        if let Some(slot) = self.confidences.get_mut(row * self.grid.width + col) {
+            *slot = conf;
+        }
+    }
+}
+
+impl RectBitGrid for ConfidenceGrid {
+    fn width(&self) -> usize {
+        self.grid.width()
+    }
+
+    fn height(&self) -> usize {
+        self.grid.height()
+    }
+
+    fn bit(&self, row: usize, col: usize) -> bool {
+        self.grid.bit(row, col)
+    }
+
+    fn bit_confidence(&self, row: usize, col: usize) -> u8 {
+        self.confidences.get(row * self.grid.width + col).copied().unwrap_or(255)
+    }
+}
+
+/// Build an rMQR grid together with per-cell confidences, marking every bit belonging to
+/// a byte in `low_conf_bytes` with confidence `20` and all other bits with `255`.
+fn build_rmqr_confidence_grid(
+    ver_idx: usize,
+    ecc_level: u8,
+    bytes: &[u8],
+    low_conf_bytes: &[usize],
+) -> Option<ConfidenceGrid> {
+    let raw_grid = build_rmqr_grid(ver_idx, ecc_level, bytes)?;
+    let info = RMQR_VERSION_DATA.get(ver_idx)?;
+    let height = info.height;
+    let width = info.width;
+    let mut conf_grid = ConfidenceGrid::from_raw(raw_grid);
+
+    let mut bi = 0usize;
+    let total_bits = bytes.len() * 8;
+    let mut col = width - 2;
+    while col > 0 && bi < total_bits {
+        let col_right = col;
+        let col_left = col - 1;
+        let pair_index = (width - 1 - col) / 2;
+        let going_up = pair_index.is_multiple_of(2);
+
+        let mut mark = |row: usize, c: usize| {
+            if !is_rmqr_reserved(height, width, row, c) && bi < total_bits {
+                let byte_idx = bi / 8;
+                if low_conf_bytes.contains(&byte_idx) {
+                    conf_grid.set_confidence(row, c, 20);
+                }
+                bi += 1;
+            }
+        };
+
+        if going_up {
+            for row in (0..height).rev() {
+                mark(row, col_right);
+                if col_left > 0 {
+                    mark(row, col_left);
+                }
+            }
+        } else {
+            for row in 0..height {
+                mark(row, col_right);
+                if col_left > 0 {
+                    mark(row, col_left);
+                }
+            }
+        }
+
+        if col < 2 {
+            break;
+        }
+        col -= 2;
+    }
+
+    Some(conf_grid)
+}
+
+#[test]
+fn test_rmqr_rs_erasure_decoding_singleton_bound() -> Result<(), Box<dyn Error>> {
+    rrmqr::debug::disable_debug();
+
+    // 1. Direct RS block test at the Singleton bound (E + 2*T == num_ecc)
+    let data: Vec<u8> = (0u8..40).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+    let num_ecc = 16usize;
+    let ecc = rs_encode(&data, num_ecc);
+    let mut original = Vec::with_capacity(data.len() + num_ecc);
+    original.extend_from_slice(&data);
+    original.extend_from_slice(&ecc);
+
+    // E = 10 known erasures + T = 3 unknown errors -> E + 2T = 16 == num_ecc
+    let erasure_pos = [0usize, 3, 7, 12, 18, 25, 31, 39, 44, 52];
+    let unknown_err_pos = [5usize, 22, 49];
+
+    let mut corrupted = original.clone();
+    for &p in erasure_pos.iter().chain(unknown_err_pos.iter()) {
+        if let Some(slot) = corrupted.get_mut(p) {
+            *slot ^= 0xA5;
+        }
+    }
+
+    // Error-only decoding MUST fail (13 total errors > num_ecc / 2 = 8)
+    let mut no_erasure = corrupted.clone();
+    assert_eq!(correct_rmqr_block(&mut no_erasure, num_ecc, &[]), Err(DeQRError::DataEcc));
+
+    // Erasure + error decoding MUST recover the exact original block
+    let mut with_erasure = corrupted.clone();
+    let corrected = correct_rmqr_block(&mut with_erasure, num_ecc, &erasure_pos)?;
+    assert_eq!(corrected, erasure_pos.len() + unknown_err_pos.len());
+    assert_eq!(with_erasure, original);
+
+    // Pure erasures up to E == num_ecc (16 erasures, 0 unknown errors)
+    let pure_erasures: Vec<usize> = (0..num_ecc).map(|i| i * 3 + 1).collect();
+    let mut pure_corrupted = original.clone();
+    for &p in &pure_erasures {
+        if let Some(slot) = pure_corrupted.get_mut(p) {
+            *slot ^= 0x5C;
+        }
+    }
+    assert_eq!(
+        correct_rmqr_block(&mut pure_corrupted.clone(), num_ecc, &[]),
+        Err(DeQRError::DataEcc)
+    );
+    let pure_count = correct_rmqr_block(&mut pure_corrupted, num_ecc, &pure_erasures)?;
+    assert_eq!(pure_count, num_ecc);
+    assert_eq!(pure_corrupted, original);
+
+    // Beyond Singleton bound (E = 8, T = 5 -> E + 2T = 18 > 16): must fail cleanly
+    let over_erasures = [1usize, 4, 8, 13, 19, 24, 30, 36];
+    let over_unknowns = [2usize, 10, 20, 41, 50];
+    let mut over_corrupted = original;
+    for &p in over_erasures.iter().chain(over_unknowns.iter()) {
+        if let Some(slot) = over_corrupted.get_mut(p) {
+            *slot ^= 0x33;
+        }
+    }
+    assert_eq!(
+        correct_rmqr_block(&mut over_corrupted, num_ecc, &over_erasures),
+        Err(DeQRError::DataEcc)
+    );
+
+    // 2. Multi-block interleaved erasure test on R17x139 ECC=H (ver_idx = 31, ecc_level = 1)
+    let ver_idx = 31usize;
+    let ecc_level = 1u8;
+    let info = RMQR_VERSION_DATA.get(ver_idx).ok_or("invalid version index")?;
+    let ecc_info = info.ecc.get(usize::from(ecc_level)).ok_or("missing ecc level")?;
+    let ns = ecc_info.ns;
+    let ecc_per_block = (ecc_info.bs - ecc_info.dw) / ns;
+    let payload = "ERASURE-MULTIBLOCK-R17x139-H-VERIFICATION-PAYLOAD";
+
+    let mut cw = encode_rmqr_codewords(ver_idx, ecc_level, payload.as_bytes())
+        .ok_or("failed to encode codewords")?;
+
+    // Corrupt block 0 in interleaved positions: E = ecc_per_block - 10 erasures + T = 4 unknown errors.
+    // Total errors in block 0 = ecc_per_block - 6 > ecc_per_block / 2, while E + 2T = ecc_per_block - 2 <= ecc_per_block.
+    let base = ecc_info.dw / ns;
+    let num_e = ecc_per_block - 10;
+    let num_t = 4usize;
+    let mut global_erasures = Vec::with_capacity(num_e);
+    let data_erasures = num_e.min(base);
+    let ecc_erasures = num_e.saturating_sub(data_erasures);
+    for k in 0..data_erasures {
+        global_erasures.push(k * ns);
+    }
+    for j in 0..ecc_erasures {
+        global_erasures.push(ecc_info.dw + j * ns);
+    }
+    for &idx in &global_erasures {
+        if let Some(slot) = cw.get_mut(idx) {
+            *slot ^= 0x7E;
+        }
+    }
+    for j in ecc_erasures..(ecc_erasures + num_t) {
+        let idx = ecc_info.dw + j * ns;
+        if let Some(slot) = cw.get_mut(idx) {
+            *slot ^= 0xE7;
+        }
+    }
+
+    let mut raw = RmqrRawData::new();
+    for &b in &cw {
+        for s in (0..8).rev() {
+            raw.push(((b >> s) & 1) != 0);
+        }
+    }
+    let meta = rrmqr::RmqrMetaData {
+        version: rrmqr::RmqrVersion::from_dimensions(info.height, info.width)?,
+        ecc_level,
+    };
+
+    assert!(
+        rmqr_ecc_candidates(&meta, &raw, &[]).is_empty(),
+        "error-only RS should fail when block 0 has {} > {} errors",
+        num_e + num_t,
+        ecc_per_block / 2
+    );
+    let recovered = rmqr_ecc_candidates(&meta, &raw, &global_erasures);
+    assert!(!recovered.is_empty(), "erasure-assisted RS should recover multi-block R17x139 ECC=H");
+
+    Ok(())
+}
+
+#[test]
+fn test_rmqr_confidence_based_erasure_end_to_end() -> Result<(), Box<dyn Error>> {
+    rrmqr::debug::disable_debug();
+    let ver_idx = 31usize;
+    let ecc_level = 1u8;
+    let info = RMQR_VERSION_DATA.get(ver_idx).ok_or("invalid version index")?;
+    let ecc_info = info.ecc.get(usize::from(ecc_level)).ok_or("missing ecc level")?;
+    let ns = ecc_info.ns;
+    let ecc_per_block = (ecc_info.bs - ecc_info.dw) / ns;
+    let payload = "END-TO-END-CONFIDENCE-ERASURE-DECODE-TEST-0123456789";
+
+    let mut cw = encode_rmqr_codewords(ver_idx, ecc_level, payload.as_bytes())
+        .ok_or("failed to encode codewords")?;
+
+    // Corrupt (ecc_per_block - 4) bytes in block 0 (spanning both its data and ECC bytes):
+    // exceeds error-only limit (ecc_per_block / 2) but stays within erasure capacity (ecc_per_block).
+    let base = ecc_info.dw / ns;
+    let corrupt_count = ecc_per_block - 4;
+    let mut corrupted_indices = Vec::with_capacity(corrupt_count);
+    for k in 0..base.min(corrupt_count) {
+        corrupted_indices.push(k * ns);
+    }
+    for j in 0..corrupt_count.saturating_sub(base) {
+        corrupted_indices.push(ecc_info.dw + j * ns);
+    }
+    for &idx in &corrupted_indices {
+        if let Some(slot) = cw.get_mut(idx) {
+            *slot ^= 0xFF;
+        }
+    }
+
+    // Without confidence metadata (all bits confidence 255), decode_rmqr must fail with DataEcc
+    let plain_grid = build_rmqr_grid(ver_idx, ecc_level, &cw).ok_or("failed to build grid")?;
+    let mut out_plain = Vec::new();
+    assert_eq!(decode_rmqr(&plain_grid, &mut out_plain).err(), Some(DeQRError::DataEcc));
+
+    // With low confidence on the corrupted bytes, decode_rmqr must recover the exact payload
+    let conf_grid = build_rmqr_confidence_grid(ver_idx, ecc_level, &cw, &corrupted_indices)
+        .ok_or("failed to build confidence grid")?;
+    let mut out_conf = Vec::new();
+    decode_rmqr(&conf_grid, &mut out_conf)?;
+    assert_eq!(out_conf, payload.as_bytes());
+
+    Ok(())
+}
+
+#[test]
+fn test_rmqr_wolf_jolion_uneven_illumination_and_low_contrast() -> Result<(), Box<dyn Error>> {
+    rrmqr::debug::disable_debug();
+    let ver_idx = 18usize; // R13x59
+    let payload = "WOLF-JOLION-UNEVEN-SHADING-OK";
+    let cw = encode_rmqr_codewords(ver_idx, 0, payload.as_bytes())
+        .ok_or("failed to encode codewords")?;
+    let grid = build_rmqr_grid(ver_idx, 0, &cw).ok_or("failed to build grid")?;
+    let clean = render_grid(&grid, 8, 4).ok_or("failed to render grid")?;
+
+    // Apply strong uneven illumination + low-contrast shadow across the symbol:
+    // left side dark shadow (black=30, white=95), right side bright glare (black=140, white=245).
+    // Global Otsu cannot separate both sides with a single threshold, whereas Wolf-Jolion can.
+    let w = clean.width();
+    let h = clean.height();
+    let mut shaded = GrayImage::new(w, h);
+    for y in 0..h {
+        let fy = f64::from(y) / f64::from(h.max(1));
+        for x in 0..w {
+            let fx = f64::from(x) / f64::from(w.max(1));
+            let t = (0.8 * fx + 0.2 * fy).clamp(0.0, 1.0);
+            let dark_luma = 30.0 + 110.0 * t;
+            let light_luma = 95.0 + 150.0 * t;
+            let is_white = clean.get_pixel(x, y).0[0] > 128;
+            let val = if is_white { light_luma } else { dark_luma };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "shaded luma is clamped to [0, 255]"
+            )]
+            let byte = val.round().clamp(0.0, 255.0) as u8;
+            shaded.put_pixel(x, y, Luma([byte]));
+        }
+    }
+
+    let cfg = PreparationConfig { use_wolf_jolion: true, wolf_jolion_k: 0.5, ..Default::default() };
+    let mut prepared = PreparedImage::prepare_with_config(shaded, cfg);
+    let grids = prepared.detect_rmqr_grids();
+    let decoded = grids.iter().find_map(|g| g.decode().ok()).map(|(_, s)| s);
+    assert_eq!(decoded.as_deref(), Some(payload));
+
+    Ok(())
+}
+
+#[test]
+fn test_rmqr_alignment_strip_homography_curved_wide_symbol() -> Result<(), Box<dyn Error>> {
+    rrmqr::debug::disable_debug();
+    let ver_idx = 31usize; // R17x139 (5 alignment pattern pairs)
+    let payload = "CURVED-WIDE-R17x139-ALIGNMENT-STRIP-HOMOGRAPHY-TEST";
+    let cw = encode_rmqr_codewords(ver_idx, 0, payload.as_bytes())
+        .ok_or("failed to encode codewords")?;
+    let grid = build_rmqr_grid(ver_idx, 0, &cw).ok_or("failed to build grid")?;
+    let mod_px = 8u32;
+    let src = render_grid(&grid, mod_px, 4).ok_or("failed to render grid")?;
+
+    // Apply a non-planar sinusoidal bow warp (~2.2 modules vertical bow in the center)
+    // that exceeds a single global planar homography's tolerance.
+    let bow_px = 2.2 * f64::from(mod_px);
+    let pad_y = 40u32;
+    let dst_w = src.width();
+    let dst_h = src.height() + 2 * pad_y;
+    let sw_f = f64::from(src.width().max(1));
+    let mut curved = GrayImage::from_pixel(dst_w, dst_h, Luma([255]));
+
+    for y in 0..dst_h {
+        for x in 0..dst_w {
+            let phase = std::f64::consts::PI * (f64::from(x) / sw_f);
+            let sy = f64::from(y) - f64::from(pad_y) - bow_px * phase.sin();
+            if sy >= 0.0 && sy < f64::from(src.height()) {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "sy is bounds-checked within src height"
+                )]
+                let sy_u32 = sy as u32;
+                curved.put_pixel(x, y, *src.get_pixel(x, sy_u32));
+            }
+        }
+    }
+
+    let mut prepared = PreparedImage::prepare(curved);
+    let grids = prepared.detect_rmqr_grids();
+    let decoded = grids.iter().find_map(|g| g.decode().ok()).map(|(_, s)| s);
+    assert_eq!(decoded.as_deref(), Some(payload));
+
+    Ok(())
+}
+
+#[test]
+fn test_rmqr_camera_fixture_no_phantoms_and_rotations() -> Result<(), Box<dyn Error>> {
+    rrmqr::debug::disable_debug();
+    let img =
+        image::load_from_memory(include_bytes!("data/rmqr_v32_H_corrupt_and_working_camera.jpg"))?
+            .to_luma8();
+    let expected = "VER32 1auEEzhZS2adfrn3mxEdAdApUaYwVoLU8TaY7d65yhDK96RYyah4mHbUCIdw5V726MSKO";
+
+    // Default Otsu across key rotations including formerly phantom-prone (40°, 70°) and 140°
+    for deg in [0.0f64, 40.0, 70.0, 140.0, 250.0] {
+        let rotated = if deg == 0.0 { img.clone() } else { rotate_gray_padded(&img, deg, 255) };
+        let mut prepared = PreparedImage::prepare(rotated);
+        let grids = prepared.detect_rmqr_grids();
+        assert_eq!(grids.len(), 2, "expected exactly 2 grids (zero phantoms) with Otsu at {deg}°");
+        for (idx, g) in grids.iter().enumerate() {
+            let (meta, content) = g.decode()?;
+            assert_eq!(meta.version.height, 17);
+            assert_eq!(meta.version.width, 139);
+            assert_eq!(content, expected, "Otsu decode mismatch for grid #{idx} at {deg}°");
+        }
+    }
+
+    // Wolf-Jolion binarizer on camera fixture (0° and 140°)
+    for deg in [0.0f64, 140.0] {
+        let rotated = if deg == 0.0 { img.clone() } else { rotate_gray_padded(&img, deg, 255) };
+        let cfg =
+            PreparationConfig { use_wolf_jolion: true, wolf_jolion_k: 0.5, ..Default::default() };
+        let mut prepared = PreparedImage::prepare_with_config(rotated, cfg);
+        let grids = prepared.detect_rmqr_grids();
+        assert_eq!(
+            grids.len(),
+            2,
+            "expected exactly 2 grids (zero phantoms) with Wolf-Jolion at {deg}°"
+        );
+        for (idx, g) in grids.iter().enumerate() {
+            let (meta, content) = g.decode()?;
+            assert_eq!(meta.version.height, 17);
+            assert_eq!(meta.version.width, 139);
+            assert_eq!(content, expected, "Wolf-Jolion decode mismatch for grid #{idx} at {deg}°");
+        }
+    }
+
     Ok(())
 }

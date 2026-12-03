@@ -115,14 +115,10 @@ fn decode_with_ns(
     }
     let ecc_per_block = total_ecc / ns;
 
-    // Create a fast lookup, but respect the limit
-    let mut erasure_set = HashSet::new();
-    for (count, &idx) in raw_erasures.iter().enumerate() {
-        if count >= ecc_per_block {
-            break; // Stop adding erasures if we hit the parity limit
-        }
-        erasure_set.insert(idx);
-    }
+    // Preserve the caller's priority order (lowest-confidence bytes first) while capping
+    // erasures per block later during de-interleaving rather than across all blocks combined.
+    let erasure_rank: std::collections::HashMap<usize, usize> =
+        raw_erasures.iter().enumerate().map(|(rank, &idx)| (idx, rank)).collect();
 
     let base_data_per_block = total_data / ns;
     let num_large_blocks = total_data % ns;
@@ -130,8 +126,8 @@ fn decode_with_ns(
 
     // blocks[i] = (data_buffer, ecc_buffer)
     let mut blocks: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ns);
-    // block_erasures[i] = list of indices in the constructed block (data + ecc) to mark as erased
-    let mut block_erasures: Vec<Vec<usize>> = vec![Vec::new(); ns];
+    // block_erasures[i] = list of (priority_rank, index_in_block) to mark as erased
+    let mut block_erasures: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ns];
 
     for i in 0..ns {
         let is_large = i >= num_small_blocks;
@@ -152,9 +148,8 @@ fn decode_with_ns(
 
                 *slot = *raw.data.get(raw_ptr).ok_or(DeQRError::DataUnderflow)?;
 
-                // If this raw byte was marked as erased, mark it in the block
-                if erasure_set.contains(&raw_ptr) {
-                    erasures.push(i); // 'i' is the index in the data part
+                if let Some(&rank) = erasure_rank.get(&raw_ptr) {
+                    erasures.push((rank, i));
                 }
 
                 raw_ptr += 1;
@@ -173,10 +168,9 @@ fn decode_with_ns(
                 *slot = *raw.data.get(raw_ptr).ok_or(DeQRError::DataUnderflow)?;
             }
 
-            // If this raw byte was marked as erased, mark it in the block
-            if erasure_set.contains(&raw_ptr) {
+            if let Some(&rank) = erasure_rank.get(&raw_ptr) {
                 // Offset by data length since RS block is [Data... | ECC...]
-                erasures.push(data.len() + i);
+                erasures.push((rank, data.len() + i));
             }
 
             raw_ptr += 1;
@@ -186,23 +180,16 @@ fn decode_with_ns(
     // --- 4. Perform Correction on Each Block ---
     let mut total_errors = 0;
 
-    for (b_idx, ((data, ecc), erasures)) in blocks.iter_mut().zip(block_erasures).enumerate() {
+    for (b_idx, ((data, ecc), mut ranked_erasures)) in
+        blocks.iter_mut().zip(block_erasures).enumerate()
+    {
         let mut full_block = data.clone();
         full_block.extend_from_slice(ecc);
 
-        // Pre-check: Singleton Bound
-        // Erasures (E) + 2*Errors (T) <= Parity (P)
-        // If we have more erasures than parity bytes, correction is impossible.
-        if erasures.len() > ecc.len() {
-            crate::debug_log!(
-                "[rMQR ECC] Block {} (of {}) failed: {} erasures > {} parity bytes",
-                b_idx + 1,
-                ns,
-                erasures.len(),
-                ecc.len()
-            );
-            return Err(DeQRError::DataEcc);
-        }
+        // Keep highest-priority erasures up to this block's parity capacity.
+        ranked_erasures.sort_unstable_by_key(|&(rank, _)| rank);
+        let erasures: Vec<usize> =
+            ranked_erasures.into_iter().take(ecc.len()).map(|(_, pos)| pos).collect();
 
         let errors = correct_rmqr_block(&mut full_block, ecc.len(), &erasures)?;
         if errors > 0 {
@@ -329,6 +316,18 @@ pub fn correct_rmqr_block(
         }
     }
 
+    // 6. Verify all syndromes vanish after correction to reject false root alignments
+    for i in 0..num_ecc {
+        let mut s = GF256::ZERO;
+        let alpha_i = GF256::GENERATOR.pow(i);
+        for &byte in block.iter() {
+            s = s * alpha_i + GF256(byte);
+        }
+        if s != GF256::ZERO {
+            return Err(DeQRError::DataEcc);
+        }
+    }
+
     Ok(error_locs.len())
 }
 
@@ -338,9 +337,10 @@ fn berlekamp_massey(
     mut sigma_len: usize,
     erasure_count: usize,
 ) -> DeQRResult<([GF256; MAX_POLY_LEN], usize)> {
-    let mut b = [GF256::ZERO; MAX_POLY_LEN];
-    b[0] = GF256::ONE;
-    let mut b_len = 1;
+    // Initialize B(x) to the erasure locator polynomial Λ_e(x) so every subsequent
+    // Berlekamp-Massey update preserves all known erasure roots.
+    let mut b = sigma;
+    let mut b_len = sigma_len;
 
     let mut l = erasure_count;
     let mut b_val = GF256::ONE;
@@ -378,7 +378,7 @@ fn berlekamp_massey(
             }
 
             if 2 * l <= k + erasure_count {
-                l = k + 1 - l;
+                l = k + 1 + erasure_count - l;
                 b = old_sigma;
                 b_len = old_sigma_len;
                 b_val = d;
