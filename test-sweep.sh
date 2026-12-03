@@ -110,9 +110,11 @@ for input_png in "${INPUT_FILES[@]}"; do
         --radii 0,1.5,0.9,0.65 \
         --yaws -30,-15,0,15,30 \
         --pitches -20,0,20 \
-        --rolls -10,0,10 \
+        --rolls 45,135,225 \
         --blurs 0,0.8,1.6,2.4 \
         --qualities 95,70,45,25 \
+        --noise 10 \
+        --glare 40 \
         --max-samples "${MAX_SAMPLES}" \
         "${input_png}" \
         "${suite_dir}"

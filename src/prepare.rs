@@ -958,12 +958,15 @@ where
         let mut best_per_finder: Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> = Vec::new();
         locate_best_rmqr_regions(self, &regions, &mut best_per_finder);
 
-        // Fallback 1: When default global Otsu finds no valid rMQR grids on an unevenly
-        // illuminated or cylindrically shaded image, reconstruct the original grayscale
-        // pixels from `(buffer, confidence, global_threshold)` and retry with local
-        // Wolf-Jolion thresholding. `self.buffer` is updated only if Wolf-Jolion locates
-        // at least one valid rMQR grid.
-        if best_per_finder.is_empty()
+        // Fallback 1: When default global Otsu finds no valid rMQR grids — or only
+        // low-fitness grids (< 78%, typical under cylindrical shading or glare where
+        // one end of the symbol is washed out by a single global threshold) —
+        // reconstruct the original grayscale pixels from `(buffer, confidence, global_threshold)`
+        // and retry with local Wolf-Jolion thresholding. `self.buffer` is updated only
+        // if Wolf-Jolion recovers more grids or clearly higher structural fitness.
+        let needs_wj = best_per_finder.is_empty()
+            || best_per_finder.iter().any(|(_, loc)| loc.fitness_ratio < 0.78);
+        if needs_wj
             && let (Some(thresh), Some(conf)) = (self.global_threshold, self.confidence.clone())
         {
             let w = self.width();
@@ -990,10 +993,23 @@ where
             let mut wj_best: Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> = Vec::new();
             locate_best_rmqr_regions(&wj_img, &wj_regions, &mut wj_best);
 
-            if !wj_best.is_empty() {
+            let otsu_min = best_per_finder
+                .iter()
+                .map(|(_, loc)| loc.fitness_ratio)
+                .fold(f64::INFINITY, f64::min);
+            let wj_min =
+                wj_best.iter().map(|(_, loc)| loc.fitness_ratio).fold(f64::INFINITY, f64::min);
+            let adopt_wj = !wj_best.is_empty()
+                && (best_per_finder.is_empty()
+                    || wj_best.len() > best_per_finder.len()
+                    || (wj_best.len() == best_per_finder.len() && wj_min > otsu_min + 0.04));
+
+            if adopt_wj {
                 crate::debug_log!(
-                    "[rMQR-DEBUG] Wolf-Jolion fallback recovered {} rMQR grids",
-                    wj_best.len()
+                    "[rMQR-DEBUG] Wolf-Jolion fallback adopted {} rMQR grids (min fitness {:.1}% -> {:.1}%)",
+                    wj_best.len(),
+                    if otsu_min.is_finite() { otsu_min * 100.0 } else { 0.0 },
+                    wj_min * 100.0
                 );
                 for y in 0..h {
                     for x in 0..w {

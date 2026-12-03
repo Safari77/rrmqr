@@ -206,6 +206,7 @@ impl RmqrGridLocation {
 
         let found_sub = search_for_sub_finder_center(
             img,
+            finder_outer[0],
             (sub_est_x, sub_est_y),
             affine_sub,
             (sub_ux, sub_uy),
@@ -688,6 +689,7 @@ impl RmqrGridLocation {
 /// Returns `Some(((cx, cy), matched_scale))` on match.
 fn search_for_sub_finder_center<S>(
     img: &PreparedImage<S>,
+    finder_origin: (f64, f64),
     est: (f64, f64),
     affine_est: (f64, f64),
     u_vec: (f64, f64),
@@ -701,6 +703,12 @@ where
     if local_ms <= f64::EPSILON {
         return None;
     }
+
+    // Vector from main finder TL to nominal sub-finder estimate; used to reject
+    // mid-symbol data-area false matches closer than 58% of the expected symbol span.
+    let span_x = est.0 - finder_origin.0;
+    let span_y = est.1 - finder_origin.1;
+    let span_len2 = span_x * span_x + span_y * span_y;
 
     // Stepping by 1/4 local module size guarantees landing inside the center dot.
     let search_step = (local_ms / 4.0).max(0.5);
@@ -753,6 +761,14 @@ where
         while y <= ey {
             let mut x = sx;
             while x <= ex {
+                if span_len2 > f64::EPSILON {
+                    let proj = ((x - finder_origin.0) * span_x + (y - finder_origin.1) * span_y)
+                        / span_len2;
+                    if proj < 0.58 {
+                        x += step;
+                        continue;
+                    }
+                }
                 if is_pixel_black(img, x, y) {
                     let score = score_sub_finder_fast(img, x, y, su, sv, scaled_ms);
                     if score > 0.5 {
