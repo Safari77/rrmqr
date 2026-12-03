@@ -552,10 +552,13 @@ impl RmqrGridLocation {
         })
     }
 
-    /// Map continuous symbol coordinates `(u, v)` to image pixel coordinates `(x, y)`,
-    /// using the alignment-anchored strip homography when available.
+    /// Map continuous symbol coordinates `(u, v)` to image pixel coordinates `(x, y)`.
+    ///
+    /// Uses the alignment-anchored piecewise strip homography when available,
+    /// falling back to the global symbol perspective otherwise.
     #[inline]
-    pub(crate) fn map_symbol(&self, u: f64, v: f64) -> (f64, f64) {
+    #[must_use]
+    pub fn map_symbol(&self, u: f64, v: f64) -> (f64, f64) {
         if !self.strips.is_empty() {
             for strip in &self.strips {
                 if u >= strip.col_start && u <= strip.col_end {
@@ -572,6 +575,20 @@ impl RmqrGridLocation {
             }
         }
         self.perspective.map_f64(u, v)
+    }
+
+    /// Return the normalized structural fitness ratio in `0.0..=1.0`.
+    #[inline]
+    #[must_use]
+    pub fn fitness_ratio(&self) -> f64 {
+        self.fitness_ratio
+    }
+
+    /// Return the number of alignment-anchored strip homographies active for this grid.
+    #[inline]
+    #[must_use]
+    pub fn strip_count(&self) -> usize {
+        self.strips.len()
     }
 
     pub fn into_grid_image<S>(self, img: &PreparedImage<S>) -> RmqrRefGridImage<'_, S> {
