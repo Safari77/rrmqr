@@ -6,7 +6,10 @@ feature-depth = 1
 # More documentation for the advisories section can be found here:
 # https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
 [advisories]
-ignore = []
+ignore = [
+    "RUSTSEC-2026-0192", # https://github.com/alexheretic/ab-glyph/issues/125
+    "RUSTSEC-2024-0436", # `paste` (through rav1e) is unmaintained, migration <https://github.com/xiph/rav1e/issues/3418>
+]
 git-fetch-with-cli = false
 version = 2
 
