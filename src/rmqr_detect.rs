@@ -196,58 +196,73 @@ where
             let (origin_x, origin_y) = outer[0];
             let init_persp = damped_finder_perspective(&outer, width, height);
 
-            let map_corner = |u: f64, v: f64| -> (f64, f64) {
-                if let Some(ref p) = init_persp {
-                    p.map_f64(u, v)
-                } else {
-                    (origin_x + u * ux + v * vx, origin_y + u * uy + v * vy)
-                }
+            let map_corner_affine = |u: f64, v: f64| -> (f64, f64) {
+                (origin_x + u * ux + v * vx, origin_y + u * uy + v * vy)
             };
-
-            let tl_f = map_corner(0.0, 0.0);
-            let tr_f = map_corner(width_f, 0.0);
-            let br_f = map_corner(width_f, height_f);
-            let bl_f = map_corner(0.0, height_f);
-
-            let corners = [
-                Point { x: round_to_i32(tl_f.0), y: round_to_i32(tl_f.1) },
-                Point { x: round_to_i32(tr_f.0), y: round_to_i32(tr_f.1) },
-                Point { x: round_to_i32(br_f.0), y: round_to_i32(br_f.1) },
-                Point { x: round_to_i32(bl_f.0), y: round_to_i32(bl_f.1) },
-            ];
+            let map_corner_proj = |u: f64, v: f64| -> (f64, f64) {
+                if let Some(ref p) = init_persp { p.map_f64(u, v) } else { map_corner_affine(u, v) }
+            };
 
             // Validate corners are reasonable: on wide foreshortened diagonal symbols
             // (e.g. 139-module rMQR at yaw ±30°, roll 45°/135°/225°), damped extrapolation
             // from the 7x7 main finder can overshoot the image border by up to ~35% of the
             // symbol width even when the real foreshortened far end lies inside the frame.
             // Scale the corner margin with symbol width while requiring the symbol midpoint
-            // to lie inside the image bounds.
+            // to lie inside the image bounds. If `init_persp` over-expands due to noisy
+            // negative `g` on a scratched finder, fall back to affine corner projection.
             let img_w = i32::try_from(img.width()).unwrap_or(i32::MAX);
             let img_h = i32::try_from(img.height()).unwrap_or(i32::MAX);
             let margin = trunc_to_i32(main.module_size * (width_f * 0.40).max(10.0));
 
-            let mid_x = (tl_f.0 + tr_f.0 + br_f.0 + bl_f.0) * 0.25;
-            let mid_y = (tl_f.1 + tr_f.1 + br_f.1 + bl_f.1) * 0.25;
-            let midpoint_in_bounds = mid_x >= 0.0
-                && mid_x <= img.width() as f64
-                && mid_y >= 0.0
-                && mid_y <= img.height() as f64;
-
-            let corners_valid = midpoint_in_bounds
-                && corners.iter().all(|c| {
+            let make_and_validate = |quad_f: [(f64, f64); 4]| -> Option<[Point; 4]> {
+                let mid_x = (quad_f[0].0 + quad_f[1].0 + quad_f[2].0 + quad_f[3].0) * 0.25;
+                let mid_y = (quad_f[0].1 + quad_f[1].1 + quad_f[2].1 + quad_f[3].1) * 0.25;
+                let midpoint_in_bounds = mid_x >= 0.0
+                    && mid_x <= img.width() as f64
+                    && mid_y >= 0.0
+                    && mid_y <= img.height() as f64;
+                if !midpoint_in_bounds {
+                    return None;
+                }
+                let pts = [
+                    Point { x: round_to_i32(quad_f[0].0), y: round_to_i32(quad_f[0].1) },
+                    Point { x: round_to_i32(quad_f[1].0), y: round_to_i32(quad_f[1].1) },
+                    Point { x: round_to_i32(quad_f[2].0), y: round_to_i32(quad_f[2].1) },
+                    Point { x: round_to_i32(quad_f[3].0), y: round_to_i32(quad_f[3].1) },
+                ];
+                let ok = pts.iter().all(|c| {
                     c.x >= -margin
                         && c.x <= img_w.saturating_add(margin)
                         && c.y >= -margin
                         && c.y <= img_h.saturating_add(margin)
                 });
+                ok.then_some(pts)
+            };
 
-            if !corners_valid {
+            let proj_quad_f = [
+                map_corner_proj(0.0, 0.0),
+                map_corner_proj(width_f, 0.0),
+                map_corner_proj(width_f, height_f),
+                map_corner_proj(0.0, height_f),
+            ];
+            let affine_quad_f = [
+                map_corner_affine(0.0, 0.0),
+                map_corner_affine(width_f, 0.0),
+                map_corner_affine(width_f, height_f),
+                map_corner_affine(0.0, height_f),
+            ];
+
+            let (corners, use_affine) = if let Some(pts) = make_and_validate(proj_quad_f) {
+                (pts, false)
+            } else if let Some(pts) = make_and_validate(affine_quad_f) {
+                (pts, true)
+            } else {
                 crate::debug_log!(
                     "[rMQR] Rotation {} produces invalid corners, skipping",
                     rotation_idx
                 );
                 continue;
-            }
+            };
 
             crate::debug_log!(
                 "[rMQR] Corners for rotation {}: TL({},{}), TR({},{}), BR({},{}), BL({},{})",
@@ -264,7 +279,11 @@ where
 
             // 4. Predict Sub-Finder Location using the same transform
             // Sub-finder is near bottom-right, centered around (width - 2.5, height - 2.5)
-            let (sub_x, sub_y) = map_corner(width_f - 2.5, height_f - 2.5);
+            let (sub_x, sub_y) = if use_affine {
+                map_corner_affine(width_f - 2.5, height_f - 2.5)
+            } else {
+                map_corner_proj(width_f - 2.5, height_f - 2.5)
+            };
 
             crate::debug_log!("[rMQR] Sub-finder Estimation: ({:.2}, {:.2})", sub_x, sub_y);
             let virtual_sub = create_virtual_sub_pattern(sub_x, sub_y, main.module_size);

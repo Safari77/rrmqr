@@ -958,12 +958,34 @@ where
         let mut best_per_finder: Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> = Vec::new();
         locate_best_rmqr_regions(self, &regions, &mut best_per_finder);
 
-        // Fallback 1: When default global Otsu finds no valid rMQR grids — or only
-        // low-fitness grids (< 78%, typical under cylindrical shading or glare where
-        // one end of the symbol is washed out by a single global threshold) —
+        // Fallback 1: For scratched, shaded, blurred, or rotated 7x7 finders where
+        // connected-component flood-fill failed (e.g. a scratch bridged the white ring
+        // or connected the outer border to another component). Run before Wolf-Jolion so
+        // clean Otsu images recover immediately without re-binarizing.
+        if best_per_finder.is_empty() {
+            let bridged_caps = crate::detect::find_bridged_capstones(self);
+            if !bridged_caps.is_empty() {
+                crate::debug_log!(
+                    "[rMQR-DEBUG] Bridged fallback found {} capstones",
+                    bridged_caps.len()
+                );
+                let bridged_patterns =
+                    crate::rmqr_detect::find_rmqr_patterns(&mut img_clone, &bridged_caps);
+                let bridged_regions =
+                    crate::rmqr_detect::match_rmqr_patterns(&img_clone, &bridged_patterns);
+                crate::debug_log!(
+                    "[rMQR-DEBUG] Bridged fallback matched {} rMQR regions",
+                    bridged_regions.len()
+                );
+                locate_best_rmqr_regions(self, &bridged_regions, &mut best_per_finder);
+            }
+        }
+
+        // Fallback 2: When default global Otsu finds no valid rMQR grids — or only
+        // low-fitness grids (< 78%, typical under cylindrical shading, cast shadows, or
+        // glare where one end of the symbol is washed out by a single global threshold) —
         // reconstruct the original grayscale pixels from `(buffer, confidence, global_threshold)`
-        // and retry with local Wolf-Jolion thresholding. `self.buffer` is updated only
-        // if Wolf-Jolion recovers more grids or clearly higher structural fitness.
+        // and retry with local Wolf-Jolion thresholding (including bridged finder recovery).
         let needs_wj = best_per_finder.is_empty()
             || best_per_finder.iter().any(|(_, loc)| loc.fitness_ratio < 0.78);
         if needs_wj
@@ -993,6 +1015,17 @@ where
             let mut wj_best: Vec<(Point, crate::rmqr_grid::RmqrGridLocation)> = Vec::new();
             locate_best_rmqr_regions(&wj_img, &wj_regions, &mut wj_best);
 
+            if wj_best.is_empty() {
+                let wj_bridged = crate::detect::find_bridged_capstones(&wj_img);
+                if !wj_bridged.is_empty() {
+                    let mut wj_clone2 = wj_img.clone();
+                    let wj_b_pat =
+                        crate::rmqr_detect::find_rmqr_patterns(&mut wj_clone2, &wj_bridged);
+                    let wj_b_reg = crate::rmqr_detect::match_rmqr_patterns(&wj_clone2, &wj_b_pat);
+                    locate_best_rmqr_regions(&wj_img, &wj_b_reg, &mut wj_best);
+                }
+            }
+
             let otsu_min = best_per_finder
                 .iter()
                 .map(|(_, loc)| loc.fitness_ratio)
@@ -1020,27 +1053,6 @@ where
                 self.confidence = wj_img.confidence;
                 self.global_threshold = None;
                 best_per_finder = wj_best;
-            }
-        }
-
-        // Fallback 2: For heavily shaded, blurred, or foreshortened 7x7 finders where a
-        // 1-2px noise bridge merged the inner 3x3 stone with the outer ring during flood-fill.
-        if best_per_finder.is_empty() {
-            let bridged_caps = crate::detect::find_bridged_capstones(self);
-            if !bridged_caps.is_empty() {
-                crate::debug_log!(
-                    "[rMQR-DEBUG] Bridged fallback found {} capstones",
-                    bridged_caps.len()
-                );
-                let bridged_patterns =
-                    crate::rmqr_detect::find_rmqr_patterns(&mut img_clone, &bridged_caps);
-                let bridged_regions =
-                    crate::rmqr_detect::match_rmqr_patterns(&img_clone, &bridged_patterns);
-                crate::debug_log!(
-                    "[rMQR-DEBUG] Bridged fallback matched {} rMQR regions",
-                    bridged_regions.len()
-                );
-                locate_best_rmqr_regions(self, &bridged_regions, &mut best_per_finder);
             }
         }
 

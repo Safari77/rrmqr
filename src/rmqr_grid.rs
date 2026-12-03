@@ -967,7 +967,10 @@ where
 
     let img_w = img.width() as f64;
     let img_h = img.height() as f64;
-    let offsets: &[(f64, f64)] = if local_ms < 3.5 { &CENTER_ONLY } else { &CROSS_OFFSETS };
+    // Keep 5-point cross sampling down to 2.2 px/module so smaller multi-scale passes
+    // (e.g. 0.70x) cannot score higher than true larger-scale hits merely by switching
+    // to single-pixel sampling.
+    let offsets: &[(f64, f64)] = if local_ms < 2.2 { &CENTER_ONLY } else { &CROSS_OFFSETS };
 
     // 5x5 sub-finder (rows -2..=2, cols -2..=2) + 1-module outer quiet L-border (col 3 / row 3)
     for row in -2i32..=3i32 {

@@ -463,9 +463,8 @@ impl AreaFiller for AllCornerFinder {
     }
 }
 
-/// Fallback 7x7 finder detector that tolerates 1-2px noise bridges between the
-/// inner 3x3 stone and outer 7x7 ring (e.g. under cylindrical shading or heavy
-/// foreshortening where flood-fill merges the ring and stone into one region).
+/// Fallback 7x7 finder detector that tolerates noise bridges, broken rings,
+/// scratch-merged outer borders, and arbitrary rotations (`0°..90°`).
 pub(crate) fn find_bridged_capstones<S>(img: &PreparedImage<S>) -> Vec<CapStone>
 where
     S: ImageBuffer,
@@ -481,12 +480,26 @@ where
         score: f64,
         cx: f64,
         cy: f64,
-        u_ms: f64,
-        v_ms: f64,
+        u_vec: (f64, f64),
+        v_vec: (f64, f64),
+        axis_aligned: bool,
     }
 
     let mut hits: Vec<FinderHit> = Vec::new();
     let max_span = w.min(h);
+
+    let mut try_candidate = |cx: f64, cy: f64, u_ms: f64, v_ms: f64| {
+        if let Some(m) = best_oriented_finder_7x7(img, cx, cy, u_ms, v_ms) {
+            hits.push(FinderHit {
+                score: m.score,
+                cx,
+                cy,
+                u_vec: m.u_vec,
+                v_vec: m.v_vec,
+                axis_aligned: m.axis_aligned,
+            });
+        }
+    };
 
     // Pass 1: Vertical 1:1:3:1:1 runs -> trace horizontal extent across bridges
     for x in 0..w {
@@ -500,30 +513,27 @@ where
                 }
                 let cy = (y_start + y_end) as f64 * 0.5;
                 let cy_i = clamp_to_usize(cy, h - 1);
-                let bridge_tol = if v_ms >= 3.0 { 2 } else { 1 };
+                let bridge_tol = if v_ms >= 3.0 { 3 } else { 1 };
                 let max_arm = clamp_to_usize(v_ms * 8.0, w);
-                let Some(x_left) = trace_finder_arm(img, x, cy_i, -1, 0, max_arm, bridge_tol)
-                else {
-                    continue;
-                };
-                let Some(x_right) = trace_finder_arm(img, x, cy_i, 1, 0, max_arm, bridge_tol)
-                else {
-                    continue;
-                };
-                let u_span = x_right.saturating_sub(x_left) + 1;
-                let u_ms = u_span as f64 / 7.0;
-                if u_ms < 2.0 || !(0.35..=2.8).contains(&(u_ms / v_ms)) {
-                    continue;
+                let x_left = trace_finder_arm(img, x, cy_i, -1, 0, max_arm, bridge_tol);
+                let x_right = trace_finder_arm(img, x, cy_i, 1, 0, max_arm, bridge_tol);
+                if let (Some(xl), Some(xr)) = (x_left, x_right) {
+                    let u_span = xr.saturating_sub(xl) + 1;
+                    let u_ms = u_span as f64 / 7.0;
+                    if u_ms >= 2.0 && (0.35..=2.8).contains(&(u_ms / v_ms)) {
+                        let cx = (xl + xr + 1) as f64 * 0.5;
+                        try_candidate(cx, cy, u_ms, v_ms);
+                        continue;
+                    }
                 }
-                let cx = (x_left + x_right + 1) as f64 * 0.5;
-                if let Some(score) = score_bridged_finder_7x7(img, cx, cy, u_ms, v_ms) {
-                    hits.push(FinderHit { score, cx, cy, u_ms, v_ms });
-                }
+                // If a scratch blocked one horizontal arm, still test the symmetric estimate
+                // centered on `(x, cy)` so diagonal/scratched finders remain discoverable.
+                try_candidate(x as f64 + 0.5, cy, v_ms, v_ms);
             }
         }
     }
 
-    // Pass 2: Horizontal 1:1:3:1:1 runs -> trace vertical extent (for 90-degree rotations)
+    // Pass 2: Horizontal 1:1:3:1:1 runs -> trace vertical extent (for 90-degree & diagonal rotations)
     for y in 0..h {
         let mut scanner = LineScanner::new(img.get_pixel_byte(0, y));
         for x in 1..=w {
@@ -535,23 +545,20 @@ where
                 }
                 let cx = (x_start + x_end) as f64 * 0.5;
                 let cx_i = clamp_to_usize(cx, w - 1);
-                let bridge_tol = if u_ms >= 3.0 { 2 } else { 1 };
+                let bridge_tol = if u_ms >= 3.0 { 3 } else { 1 };
                 let max_arm = clamp_to_usize(u_ms * 8.0, h);
-                let Some(y_top) = trace_finder_arm(img, cx_i, y, 0, -1, max_arm, bridge_tol) else {
-                    continue;
-                };
-                let Some(y_bot) = trace_finder_arm(img, cx_i, y, 0, 1, max_arm, bridge_tol) else {
-                    continue;
-                };
-                let v_span = y_bot.saturating_sub(y_top) + 1;
-                let v_ms = v_span as f64 / 7.0;
-                if v_ms < 2.0 || !(0.35..=2.8).contains(&(u_ms / v_ms)) {
-                    continue;
+                let y_top = trace_finder_arm(img, cx_i, y, 0, -1, max_arm, bridge_tol);
+                let y_bot = trace_finder_arm(img, cx_i, y, 0, 1, max_arm, bridge_tol);
+                if let (Some(yt), Some(yb)) = (y_top, y_bot) {
+                    let v_span = yb.saturating_sub(yt) + 1;
+                    let v_ms = v_span as f64 / 7.0;
+                    if v_ms >= 2.0 && (0.35..=2.8).contains(&(u_ms / v_ms)) {
+                        let cy = (yt + yb + 1) as f64 * 0.5;
+                        try_candidate(cx, cy, u_ms, v_ms);
+                        continue;
+                    }
                 }
-                let cy = (y_top + y_bot + 1) as f64 * 0.5;
-                if let Some(score) = score_bridged_finder_7x7(img, cx, cy, u_ms, v_ms) {
-                    hits.push(FinderHit { score, cx, cy, u_ms, v_ms });
-                }
+                try_candidate(cx, y as f64 + 0.5, u_ms, u_ms);
             }
         }
     }
@@ -559,21 +566,25 @@ where
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
 
     // Cluster nearby hits and fit oriented 4-corner quads from the 7x7 outer edges.
-    let mut selected: Vec<FinderHit> = Vec::with_capacity(8);
+    let mut selected: Vec<FinderHit> = Vec::with_capacity(12);
     for hit in hits {
-        let sep = hit.u_ms.max(hit.v_ms) * 3.0;
+        let u_len = hit.u_vec.0.hypot(hit.u_vec.1);
+        let v_len = hit.v_vec.0.hypot(hit.v_vec.1);
+        let sep = u_len.max(v_len) * 3.0;
         if selected.iter().any(|s| (hit.cx - s.cx).hypot(hit.cy - s.cy) < sep) {
             continue;
         }
         selected.push(hit);
-        if selected.len() >= 8 {
+        if selected.len() >= 12 {
             break;
         }
     }
 
     let mut capstones = Vec::with_capacity(selected.len());
     for hit in selected {
-        if let Some(cap) = build_bridged_capstone(img, hit.cx, hit.cy, hit.u_ms, hit.v_ms) {
+        if let Some(cap) =
+            build_bridged_capstone(img, hit.cx, hit.cy, hit.u_vec, hit.v_vec, hit.axis_aligned)
+        {
             capstones.push(cap);
         }
     }
@@ -726,127 +737,259 @@ fn trace_finder_arm<S: ImageBuffer>(
     if dx != 0 { usize::try_from(last_x).ok() } else { usize::try_from(last_y).ok() }
 }
 
-/// Verify a candidate 7x7 finder center `(cx, cy)` with local module steps `(u_ms, v_ms)`.
-fn score_bridged_finder_7x7<S: ImageBuffer>(
+/// Verify a candidate 7x7 finder center `(cx, cy)` along oriented module basis `(u_vec, v_vec)`.
+fn score_oriented_finder_7x7<S: ImageBuffer>(
     img: &PreparedImage<S>,
     cx: f64,
     cy: f64,
-    u_ms: f64,
-    v_ms: f64,
+    u_vec: (f64, f64),
+    v_vec: (f64, f64),
 ) -> Option<f64> {
     let w = img.width();
     let h = img.height();
+    let w_f = w as f64;
+    let h_f = h as f64;
+
+    // Fast-fail on the 3x3 inner core (allowing up to 2 white scratch pixels inside
+    // the 3x3 core, including the center pixel) before probing the 40 ring/border cells.
     let mut core_black = 0u32;
+    for row in -1i32..=1i32 {
+        let rf = f64::from(row);
+        for col in -1i32..=1i32 {
+            let cf = f64::from(col);
+            let px = cx + cf * u_vec.0 + rf * v_vec.0;
+            let py = cy + cf * u_vec.1 + rf * v_vec.1;
+            if px < 0.0 || py < 0.0 || px >= w_f || py >= h_f {
+                return None;
+            }
+            if img.get_pixel_byte(clamp_to_usize(px, w - 1), clamp_to_usize(py, h - 1)) != 0 {
+                core_black += 1;
+            }
+        }
+    }
+    if core_black < 7 {
+        return None;
+    }
+
     let mut ring_white = 0u32;
     let mut outer_black = 0u32;
 
     for row in -3i32..=3i32 {
+        let rf = f64::from(row);
         for col in -3i32..=3i32 {
-            let px = cx + f64::from(col) * u_ms;
-            let py = cy + f64::from(row) * v_ms;
-            if px < 0.0 || py < 0.0 || px >= w as f64 || py >= h as f64 {
+            let ring = row.abs().max(col.abs());
+            if ring <= 1 {
+                continue;
+            }
+            let cf = f64::from(col);
+            let px = cx + cf * u_vec.0 + rf * v_vec.0;
+            let py = cy + cf * u_vec.1 + rf * v_vec.1;
+            if px < 0.0 || py < 0.0 || px >= w_f || py >= h_f {
                 return None;
             }
             let dark =
                 img.get_pixel_byte(clamp_to_usize(px, w - 1), clamp_to_usize(py, h - 1)) != 0;
-            let ring = row.abs().max(col.abs());
-            match ring {
-                0 | 1 => {
-                    if dark {
-                        core_black += 1;
-                    }
+            if ring == 2 {
+                if !dark {
+                    ring_white += 1;
                 }
-                2 => {
-                    if !dark {
-                        ring_white += 1;
-                    }
-                }
-                _ => {
-                    if dark {
-                        outer_black += 1;
-                    }
-                }
+            } else if dark {
+                outer_black += 1;
             }
         }
     }
 
-    if core_black < 8 || ring_white < 10 || outer_black < 19 {
+    if ring_white < 10 || outer_black < 18 {
         return None;
     }
 
-    Some(f64::from(core_black) / 9.0 + f64::from(ring_white) / 16.0 + f64::from(outer_black) / 24.0)
+    // Mild bonus for the 1-module white separator/quiet zone surrounding the 7x7 finder
+    // so true finders rank ahead of dense data-area coincidences without rejecting
+    // scratched borders.
+    let mut quiet_white = 0u32;
+    let mut quiet_total = 0u32;
+    for i in -3i32..=3i32 {
+        let fi = f64::from(i);
+        for (cu, cv) in [(fi, -4.0), (fi, 4.0), (-4.0, fi), (4.0, fi)] {
+            let px = cx + cu * u_vec.0 + cv * v_vec.0;
+            let py = cy + cu * u_vec.1 + cv * v_vec.1;
+            if px >= 0.0 && py >= 0.0 && px < w_f && py < h_f {
+                quiet_total += 1;
+                if img.get_pixel_byte(clamp_to_usize(px, w - 1), clamp_to_usize(py, h - 1)) == 0 {
+                    quiet_white += 1;
+                }
+            }
+        }
+    }
+    let quiet_bonus =
+        if quiet_total > 0 { 0.4 * f64::from(quiet_white) / f64::from(quiet_total) } else { 0.0 };
+
+    Some(
+        f64::from(core_black) / 9.0
+            + f64::from(ring_white) / 16.0
+            + f64::from(outer_black) / 24.0
+            + quiet_bonus,
+    )
 }
 
-/// Fit the 4 outer edges of a verified 7x7 finder across interior chords starting
-/// from the 3x3 center stone (using `trace_finder_arm` + median Theil-Sen line fits)
-/// and intersect them to recover accurate inclusive pixel corners `[TL, TR, BR, BL]`.
-fn build_bridged_capstone<S: ImageBuffer>(
+#[derive(Clone, Copy)]
+struct OrientedFinderMatch {
+    score: f64,
+    u_vec: (f64, f64),
+    v_vec: (f64, f64),
+    axis_aligned: bool,
+}
+
+/// Evaluate a candidate 7x7 finder across axis-aligned (`0°`) and rotated (`15°..75°`)
+/// orientations, returning the best matched orientation and local module basis.
+fn best_oriented_finder_7x7<S: ImageBuffer>(
     img: &PreparedImage<S>,
     cx: f64,
     cy: f64,
     u_ms: f64,
     v_ms: f64,
+) -> Option<OrientedFinderMatch> {
+    let mut best: Option<OrientedFinderMatch> = None;
+
+    if let Some(score) = score_oriented_finder_7x7(img, cx, cy, (u_ms, 0.0), (0.0, v_ms)) {
+        best = Some(OrientedFinderMatch {
+            score,
+            u_vec: (u_ms, 0.0),
+            v_vec: (0.0, v_ms),
+            axis_aligned: true,
+        });
+        if score >= 3.25 {
+            return best;
+        }
+    }
+
+    // For a square rotated by angle `theta`, horizontal/vertical center cross-sections
+    // scale by `1 / max(|cos theta|, |sin theta|)`, so `ms = slice_ms * max(|cos|, |sin|)`.
+    // Test 15-degree increments covering [15°, 75°] (max angular error <= 7.5°, keeping
+    // all 49 module centers inside their cells) plus mild aspect ratios for diagonal tilt.
+    const ROT_ANGLES: [(f64, f64); 5] = [
+        (0.9659258262890683, 0.25881904510252074), // 15°
+        (0.8660254037844387, 0.5),                 // 30°
+        (std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2), // 45°
+        (0.5, 0.8660254037844387),                 // 60°
+        (0.25881904510252074, 0.9659258262890683), // 75°
+    ];
+
+    let avg_slice_ms = (u_ms + v_ms) * 0.5;
+    for &(ca, sa) in &ROT_ANGLES {
+        let base_ms = avg_slice_ms * ca.abs().max(sa.abs());
+        if base_ms < 2.0 {
+            continue;
+        }
+        let try_aspect = |su: f64, sv: f64, best: &mut Option<OrientedFinderMatch>| {
+            let uv = (ca * base_ms * su, sa * base_ms * su);
+            let vv = (-sa * base_ms * sv, ca * base_ms * sv);
+            if let Some(score) = score_oriented_finder_7x7(img, cx, cy, uv, vv)
+                && best.is_none_or(|b| score > b.score)
+            {
+                *best =
+                    Some(OrientedFinderMatch { score, u_vec: uv, v_vec: vv, axis_aligned: false });
+            }
+        };
+        try_aspect(1.0, 1.0, &mut best);
+        if best.is_none_or(|b| b.score < 3.0) {
+            try_aspect(1.0, 1.22, &mut best);
+            try_aspect(1.22, 1.0, &mut best);
+        }
+        if best.is_some_and(|b| b.score >= 3.25) {
+            break;
+        }
+    }
+
+    best
+}
+
+/// Fit the 4 outer edges of a verified 7x7 finder (axis-aligned via Theil-Sen chord
+/// fits or arbitrary-angle via oriented basis initialization + `refine_finder_corners_7x7`)
+/// to recover accurate inclusive pixel corners `[TL, TR, BR, BL]`.
+fn build_bridged_capstone<S: ImageBuffer>(
+    img: &PreparedImage<S>,
+    cx: f64,
+    cy: f64,
+    u_vec: (f64, f64),
+    v_vec: (f64, f64),
+    axis_aligned: bool,
 ) -> Option<CapStone> {
     let w = img.width();
     let h = img.height();
     let max_x = w.saturating_sub(1);
     let max_y = h.saturating_sub(1);
-    let cx_i = clamp_to_usize(cx, max_x);
-    let cy_i = clamp_to_usize(cy, max_y);
 
-    let u_bridge_tol = if u_ms >= 3.0 { 2 } else { 1 };
-    let v_bridge_tol = if v_ms >= 3.0 { 2 } else { 1 };
-    let max_v_arm = clamp_to_usize(v_ms * 6.0, h);
-    let max_u_arm = clamp_to_usize(u_ms * 6.0, w);
+    let mut corners_f = if axis_aligned {
+        let u_ms = u_vec.0.hypot(u_vec.1);
+        let v_ms = v_vec.0.hypot(v_vec.1);
+        let cx_i = clamp_to_usize(cx, max_x);
+        let cy_i = clamp_to_usize(cy, max_y);
 
-    // Sample 5 vertical chords through the 3x3 center stone (u_off in [-1.0, +1.0])
-    let mut top_pts = Vec::with_capacity(5);
-    let mut bot_pts = Vec::with_capacity(5);
-    for &u_off in &[-1.0f64, -0.5, 0.0, 0.5, 1.0] {
-        let sx = clamp_to_usize(cx + u_off * u_ms, max_x);
-        if let Some(ey) = trace_finder_arm(img, sx, cy_i, 0, -1, max_v_arm, v_bridge_tol) {
-            top_pts.push((sx as f64 + 0.5, ey as f64 + 0.5));
-        }
-        if let Some(ey) = trace_finder_arm(img, sx, cy_i, 0, 1, max_v_arm, v_bridge_tol) {
-            bot_pts.push((sx as f64 + 0.5, ey as f64 + 0.5));
-        }
-    }
+        let u_bridge_tol = if u_ms >= 3.0 { 3 } else { 1 };
+        let v_bridge_tol = if v_ms >= 3.0 { 3 } else { 1 };
+        let max_v_arm = clamp_to_usize(v_ms * 6.0, h);
+        let max_u_arm = clamp_to_usize(u_ms * 6.0, w);
 
-    // Sample 5 horizontal chords through the 3x3 center stone (v_off in [-1.0, +1.0])
-    let mut left_pts = Vec::with_capacity(5);
-    let mut right_pts = Vec::with_capacity(5);
-    for &v_off in &[-1.0f64, -0.5, 0.0, 0.5, 1.0] {
-        let sy = clamp_to_usize(cy + v_off * v_ms, max_y);
-        if let Some(ex) = trace_finder_arm(img, cx_i, sy, -1, 0, max_u_arm, u_bridge_tol) {
-            left_pts.push((ex as f64 + 0.5, sy as f64 + 0.5));
+        // Sample 5 vertical chords through the 3x3 center stone (u_off in [-1.0, +1.0])
+        let mut top_pts = Vec::with_capacity(5);
+        let mut bot_pts = Vec::with_capacity(5);
+        for &u_off in &[-1.0f64, -0.5, 0.0, 0.5, 1.0] {
+            let sx = clamp_to_usize(cx + u_off * u_ms, max_x);
+            if let Some(ey) = trace_finder_arm(img, sx, cy_i, 0, -1, max_v_arm, v_bridge_tol) {
+                top_pts.push((sx as f64 + 0.5, ey as f64 + 0.5));
+            }
+            if let Some(ey) = trace_finder_arm(img, sx, cy_i, 0, 1, max_v_arm, v_bridge_tol) {
+                bot_pts.push((sx as f64 + 0.5, ey as f64 + 0.5));
+            }
         }
-        if let Some(ex) = trace_finder_arm(img, cx_i, sy, 1, 0, max_u_arm, u_bridge_tol) {
-            right_pts.push((ex as f64 + 0.5, sy as f64 + 0.5));
-        }
-    }
 
-    // Robust median-slope (Theil-Sen) line fits resist isolated 1-2px noise outliers.
-    let (ta, tb) = fit_line_theil_sen_y_of_x(&top_pts).unwrap_or((0.0, cy - 3.0 * v_ms));
-    let (ba, bb) = fit_line_theil_sen_y_of_x(&bot_pts).unwrap_or((0.0, cy + 3.0 * v_ms));
-    let (lc, ld) = fit_line_theil_sen_x_of_y(&left_pts).unwrap_or((0.0, cx - 3.0 * u_ms));
-    let (rc, rd) = fit_line_theil_sen_x_of_y(&right_pts).unwrap_or((0.0, cx + 3.0 * u_ms));
-
-    let intersect = |a: f64, b: f64, c: f64, d: f64| -> Option<(f64, f64)> {
-        let denom = 1.0 - a * c;
-        if denom.abs() < 1e-6 {
-            return None;
+        // Sample 5 horizontal chords through the 3x3 center stone (v_off in [-1.0, +1.0])
+        let mut left_pts = Vec::with_capacity(5);
+        let mut right_pts = Vec::with_capacity(5);
+        for &v_off in &[-1.0f64, -0.5, 0.0, 0.5, 1.0] {
+            let sy = clamp_to_usize(cy + v_off * v_ms, max_y);
+            if let Some(ex) = trace_finder_arm(img, cx_i, sy, -1, 0, max_u_arm, u_bridge_tol) {
+                left_pts.push((ex as f64 + 0.5, sy as f64 + 0.5));
+            }
+            if let Some(ex) = trace_finder_arm(img, cx_i, sy, 1, 0, max_u_arm, u_bridge_tol) {
+                right_pts.push((ex as f64 + 0.5, sy as f64 + 0.5));
+            }
         }
-        let y = (a * d + b) / denom;
-        let x = c * y + d;
-        Some((x, y))
+
+        // Robust median-slope (Theil-Sen) line fits resist isolated noise/scratch outliers.
+        let (ta, tb) = fit_line_theil_sen_y_of_x(&top_pts).unwrap_or((0.0, cy - 3.5 * v_ms));
+        let (ba, bb) = fit_line_theil_sen_y_of_x(&bot_pts).unwrap_or((0.0, cy + 3.5 * v_ms));
+        let (lc, ld) = fit_line_theil_sen_x_of_y(&left_pts).unwrap_or((0.0, cx - 3.5 * u_ms));
+        let (rc, rd) = fit_line_theil_sen_x_of_y(&right_pts).unwrap_or((0.0, cx + 3.5 * u_ms));
+
+        let intersect = |a: f64, b: f64, c: f64, d: f64| -> Option<(f64, f64)> {
+            let denom = 1.0 - a * c;
+            if denom.abs() < 1e-6 {
+                return None;
+            }
+            let y = (a * d + b) / denom;
+            let x = c * y + d;
+            Some((x, y))
+        };
+
+        [
+            intersect(ta, tb, lc, ld)?,
+            intersect(ta, tb, rc, rd)?,
+            intersect(ba, bb, rc, rd)?,
+            intersect(ba, bb, lc, ld)?,
+        ]
+    } else {
+        let half_u = (3.5 * u_vec.0, 3.5 * u_vec.1);
+        let half_v = (3.5 * v_vec.0, 3.5 * v_vec.1);
+        [
+            (cx - half_u.0 - half_v.0, cy - half_u.1 - half_v.1),
+            (cx + half_u.0 - half_v.0, cy + half_u.1 - half_v.1),
+            (cx + half_u.0 + half_v.0, cy + half_u.1 + half_v.1),
+            (cx - half_u.0 + half_v.0, cy - half_u.1 + half_v.1),
+        ]
     };
 
-    let tl = intersect(ta, tb, lc, ld)?;
-    let tr = intersect(ta, tb, rc, rd)?;
-    let br = intersect(ba, bb, rc, rd)?;
-    let bl = intersect(ba, bb, lc, ld)?;
-
-    let mut corners_f = [tl, tr, br, bl];
     refine_finder_corners_7x7(img, &mut corners_f);
 
     let to_pt = |(px, py): (f64, f64)| -> Point {
@@ -939,30 +1082,14 @@ fn refine_finder_corners_7x7<S: ImageBuffer>(
         return;
     };
 
-    for step in [3.0f64, 1.5, 0.75] {
-        for _ in 0..4 {
+    // Phase 1: Coarse whole-quad translation and rotation around the centroid so
+    // rotated 7x7 finders align with the outer edges before edge/corner refinement.
+    for &(step, rot_deg) in &[(4.0f64, 5.0f64), (2.0, 2.5)] {
+        for _ in 0..3 {
             let mut improved = false;
-            // First try moving entire edges (top, bottom, left, right) cleanly
-            let edge_moves: [([usize; 2], f64, f64); 8] = [
-                ([0, 1], 0.0, -step),
-                ([0, 1], 0.0, step),
-                ([2, 3], 0.0, -step),
-                ([2, 3], 0.0, step),
-                ([0, 3], -step, 0.0),
-                ([0, 3], step, 0.0),
-                ([1, 2], -step, 0.0),
-                ([1, 2], step, 0.0),
-            ];
-            for ([i0, i1], dx, dy) in edge_moves {
-                let mut cand = *corners;
-                if let Some(p0) = cand.get_mut(i0) {
-                    p0.0 += dx;
-                    p0.1 += dy;
-                }
-                if let Some(p1) = cand.get_mut(i1) {
-                    p1.0 += dx;
-                    p1.1 += dy;
-                }
+
+            for (dx, dy) in [(-step, 0.0), (step, 0.0), (0.0, -step), (0.0, step)] {
+                let cand = corners.map(|(x, y)| (x + dx, y + dy));
                 if let Some(s) = score_quad(&cand)
                     && s > best_score
                 {
@@ -972,7 +1099,71 @@ fn refine_finder_corners_7x7<S: ImageBuffer>(
                 }
             }
 
-            // Then refine individual corners for rotation/shear/perspective
+            let cx = (corners[0].0 + corners[1].0 + corners[2].0 + corners[3].0) * 0.25;
+            let cy = (corners[0].1 + corners[1].1 + corners[2].1 + corners[3].1) * 0.25;
+            for sign in [-1.0f64, 1.0] {
+                let rad = (sign * rot_deg).to_radians();
+                let (sa, ca) = rad.sin_cos();
+                let cand = corners.map(|(x, y)| {
+                    let dx = x - cx;
+                    let dy = y - cy;
+                    (cx + dx * ca - dy * sa, cy + dx * sa + dy * ca)
+                });
+                if let Some(s) = score_quad(&cand)
+                    && s > best_score
+                {
+                    best_score = s;
+                    *corners = cand;
+                    improved = true;
+                }
+            }
+
+            if !improved {
+                break;
+            }
+        }
+    }
+
+    // Phase 2: Edge-normal shifts (rotation-invariant) and individual-corner refinement.
+    for step in [6.0f64, 3.0, 1.5, 0.75] {
+        for _ in 0..5 {
+            let mut improved = false;
+            // Shift each edge strictly along its own unit normal vector.
+            for [i0, i1] in [[0usize, 1], [1, 2], [2, 3], [3, 0]] {
+                let (Some(&p0), Some(&p1)) = (corners.get(i0), corners.get(i1)) else {
+                    continue;
+                };
+                let ex = p1.0 - p0.0;
+                let ey = p1.1 - p0.1;
+                let len = ex.hypot(ey);
+                if len <= f64::EPSILON {
+                    continue;
+                }
+                let nx = -ey / len;
+                let ny = ex / len;
+                for sign in [-1.0f64, 1.0] {
+                    let dx = nx * sign * step;
+                    let dy = ny * sign * step;
+                    let mut cand = *corners;
+                    if let Some(c0) = cand.get_mut(i0) {
+                        c0.0 += dx;
+                        c0.1 += dy;
+                    }
+                    if let Some(c1) = cand.get_mut(i1) {
+                        c1.0 += dx;
+                        c1.1 += dy;
+                    }
+                    if let Some(s) = score_quad(&cand)
+                        && s > best_score
+                    {
+                        best_score = s;
+                        *corners = cand;
+                        improved = true;
+                    }
+                }
+            }
+
+            // Refine individual corners for shear/perspective
             for idx in 0..4 {
                 for (dx, dy) in [(-step, 0.0), (step, 0.0), (0.0, -step), (0.0, step)] {
                     let mut cand = *corners;
